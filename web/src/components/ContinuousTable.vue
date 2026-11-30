@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { showErrorModal } from '@/composables/useErrorModal'
 import type { ContinuousNodeStats, ContinuousSession, ContinuousTickPoint } from '@/composables/useProbeTask'
+import { formatProbeError } from '@/utils/errors'
 import { formatMs, latencyColor, statusLabel } from '@/utils/format'
 
 const props = defineProps<{
@@ -132,6 +134,20 @@ function httpCodeClass(code: number): string {
   if (code >= 400 && code < 500) return 'badge-amber'
   return 'badge-red'
 }
+
+function openNodeErrorModal(row: ContinuousNodeStats) {
+  const err = formatProbeError(row.last_error, row.last_status)
+  showErrorModal({
+    code: 'UNKNOWN',
+    severity:
+      row.last_status === 'timeout' || row.last_status === 'overloaded' || row.last_status === 'expired'
+        ? 'warning'
+        : 'error',
+    title: `${row.node_name} · ${statusLabel(row.last_status)}`,
+    message: err.summary,
+    detail: err.detail
+  })
+}
 </script>
 
 <template>
@@ -222,6 +238,7 @@ function httpCodeClass(code: number): string {
                   v-else
                   class="badge"
                   :class="row.last_status === 'overloaded' || row.last_status === 'expired' ? 'badge-purple' : 'badge-red'"
+                  :title="formatProbeError(row.last_error, row.last_status).detail || formatProbeError(row.last_error, row.last_status).summary"
                 >
                   {{ statusLabel(row.last_status) }}
                 </span>
@@ -232,6 +249,21 @@ function httpCodeClass(code: number): string {
                 >
                   {{ row.last_http_code }}
                 </span>
+              </div>
+              <div
+                v-if="row.last_ms === null && row.sent > 0 && formatProbeError(row.last_error, row.last_status).summary"
+                class="last-err-hint"
+                :title="formatProbeError(row.last_error, row.last_status).detail || formatProbeError(row.last_error, row.last_status).summary"
+              >
+                <span>{{ formatProbeError(row.last_error, row.last_status).summary }}</span>
+                <button
+                  v-if="formatProbeError(row.last_error, row.last_status).detail"
+                  type="button"
+                  class="err-detail-btn"
+                  @click="openNodeErrorModal(row)"
+                >
+                  详情
+                </button>
               </div>
             </td>
             <td class="mono">
@@ -385,6 +417,29 @@ function httpCodeClass(code: number): string {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.last-err-hint {
+  margin-top: 3px;
+  font-size: 11px;
+  color: #b91c1c;
+  max-width: 190px;
+  line-height: 1.35;
+}
+
+.err-detail-btn {
+  margin-left: 4px;
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: #64748b;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.err-detail-btn:hover {
+  color: #0f172a;
 }
 
 .loss-warn {

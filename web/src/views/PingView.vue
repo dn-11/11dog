@@ -8,6 +8,7 @@ import ResultTable from '@/components/ResultTable.vue'
 import SummaryStatsBar from '@/components/SummaryStatsBar.vue'
 import { useNodes } from '@/composables/useNodes'
 import { useProbeTask } from '@/composables/useProbeTask'
+import { validateProbeTarget } from '@/utils/errors'
 import { exportContinuousCSV, exportContinuousJSON, exportSnapshotCSV, exportSnapshotJSON } from '@/utils/export'
 
 const { nodes, onlineNodes } = useNodes()
@@ -18,7 +19,8 @@ const {
   resultsList,
   running,
   continuous,
-  errorMsg,
+  setError,
+  clearError,
   startSingle,
   startContinuous,
   pauseContinuous,
@@ -78,14 +80,27 @@ function buildReq() {
   }
 }
 
+function validateBeforeSubmit(): boolean {
+  const err = validateProbeTarget('ping', target.value, {
+    selectedNodeCount: selectedNodeIDs.value.length,
+    onlineNodeCount: onlineNodes.value.length
+  })
+  if (err) {
+    setError(err)
+    return false
+  }
+  clearError()
+  return true
+}
+
 function handleSingle() {
-  if (!target.value.trim()) return
+  if (!validateBeforeSubmit()) return
   ipFilter.value = ''
   void startSingle(buildReq())
 }
 
 function handleContinuous() {
-  if (!target.value.trim()) return
+  if (!validateBeforeSubmit()) return
   ipFilter.value = ''
   chartSelectionSeeded.value = false
   checkedChartIDs.value = []
@@ -170,8 +185,6 @@ function handleContinuous() {
         <NodeFilterBar v-model:selected-ids="selectedNodeIDs" :nodes="nodes" />
       </div>
     </div>
-
-    <div v-if="errorMsg" class="error-banner">{{ errorMsg }}</div>
 
     <!-- Continuous Test Mode (ITDog style) -->
     <template v-if="mode === 'continuous' && continuousSession">

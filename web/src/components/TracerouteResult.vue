@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { showErrorModal } from '@/composables/useErrorModal'
 import type { NodeTaskResult } from '@/types/api'
+import { formatProbeError } from '@/utils/errors'
 import { formatMs, latencyColor, statusBadgeClass, statusLabel } from '@/utils/format'
 
 defineProps<{
@@ -11,6 +13,17 @@ const collapsed = ref<Record<string, boolean>>({})
 
 function toggle(nodeID: string) {
   collapsed.value[nodeID] = !collapsed.value[nodeID]
+}
+
+function openNodeErrorModal(res: NodeTaskResult) {
+  const err = formatProbeError(res.error_message, res.status)
+  showErrorModal({
+    code: 'UNKNOWN',
+    severity: res.status === 'timeout' || res.status === 'overloaded' || res.status === 'expired' ? 'warning' : 'error',
+    title: `${res.node_name} · ${statusLabel(res.status)}`,
+    message: err.summary,
+    detail: err.detail
+  })
 }
 </script>
 
@@ -37,8 +50,18 @@ function toggle(nodeID: string) {
       </div>
 
       <div v-if="!collapsed[res.node_id]" class="data-table-wrap">
-        <div v-if="res.error_message && res.status !== 'completed'" class="err-box">
-          {{ res.error_message }}
+        <div v-if="res.status !== 'completed' && formatProbeError(res.error_message, res.status).summary" class="err-box">
+          <div class="err-box-row">
+            <span>{{ formatProbeError(res.error_message, res.status).summary }}</span>
+            <button
+              v-if="formatProbeError(res.error_message, res.status).detail"
+              type="button"
+              class="err-raw-toggle"
+              @click="openNodeErrorModal(res)"
+            >
+              查看详情
+            </button>
+          </div>
         </div>
         <table v-if="res.traceroute?.hops?.length" class="data-table">
           <thead>
@@ -138,7 +161,40 @@ function toggle(nodeID: string) {
   padding: 10px 18px;
   color: #b91c1c;
   background: #fef2f2;
+  border-bottom: 1px solid #fecaca;
   font-size: 13px;
+}
+
+.err-box-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.err-raw-toggle {
+  border: none;
+  background: none;
+  padding: 0;
+  color: #991b1b;
+  opacity: 0.8;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.err-raw-toggle:hover {
+  opacity: 1;
+}
+
+.err-raw-code {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.05);
+  font-size: 11.5px;
+  word-break: break-all;
 }
 
 .empty-hops {

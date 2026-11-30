@@ -5,10 +5,11 @@ import ResultTable from '@/components/ResultTable.vue'
 import SummaryStatsBar from '@/components/SummaryStatsBar.vue'
 import { useNodes } from '@/composables/useNodes'
 import { useProbeTask } from '@/composables/useProbeTask'
+import { validateProbeTarget } from '@/utils/errors'
 import { exportSnapshotCSV, exportSnapshotJSON } from '@/utils/export'
 
 const { nodes, onlineNodes } = useNodes()
-const { snapshot, resultsList, running, errorMsg, startSingle } = useProbeTask()
+const { snapshot, resultsList, running, setError, clearError, startSingle } = useProbeTask()
 
 const target = ref('')
 const recordType = ref('A')
@@ -28,7 +29,15 @@ watch(
 )
 
 function handleStart() {
-  if (!target.value.trim()) return
+  const err = validateProbeTarget('dns', target.value, {
+    selectedNodeCount: selectedNodeIDs.value.length,
+    onlineNodeCount: onlineNodes.value.length
+  })
+  if (err) {
+    setError(err)
+    return
+  }
+  clearError()
   ipFilter.value = ''
   void startSingle({
     type: 'dns',
@@ -79,8 +88,6 @@ function handleStart() {
         <NodeFilterBar v-model:selected-ids="selectedNodeIDs" :nodes="nodes" />
       </div>
     </div>
-
-    <div v-if="errorMsg" class="error-banner">{{ errorMsg }}</div>
 
     <template v-if="snapshot">
       <SummaryStatsBar

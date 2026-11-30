@@ -5,10 +5,11 @@ import SummaryStatsBar from '@/components/SummaryStatsBar.vue'
 import TracerouteResult from '@/components/TracerouteResult.vue'
 import { useNodes } from '@/composables/useNodes'
 import { useProbeTask } from '@/composables/useProbeTask'
+import { validateProbeTarget } from '@/utils/errors'
 import { exportSnapshotCSV, exportSnapshotJSON } from '@/utils/export'
 
 const { nodes, onlineNodes } = useNodes()
-const { snapshot, resultsList, running, errorMsg, startSingle, stopAll } = useProbeTask()
+const { snapshot, resultsList, running, setError, clearError, startSingle, stopAll } = useProbeTask()
 
 const target = ref('')
 const maxHops = ref(30)
@@ -30,7 +31,15 @@ watch(
 )
 
 function handleStart() {
-  if (!target.value.trim()) return
+  const err = validateProbeTarget('traceroute', target.value, {
+    selectedNodeCount: selectedNodeIDs.value.length,
+    onlineNodeCount: onlineNodes.value.length
+  })
+  if (err) {
+    setError(err)
+    return
+  }
+  clearError()
   ipFilter.value = ''
   void startSingle({
     type: 'traceroute',
@@ -78,8 +87,6 @@ function handleStart() {
         <NodeFilterBar v-model:selected-ids="selectedNodeIDs" :nodes="nodes" />
       </div>
     </div>
-
-    <div v-if="errorMsg" class="error-banner">{{ errorMsg }}</div>
 
     <template v-if="snapshot">
       <SummaryStatsBar

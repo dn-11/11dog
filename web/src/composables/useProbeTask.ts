@@ -1,6 +1,8 @@
 import { computed, onUnmounted, ref } from 'vue'
 import { cancelTask, createTask, subscribeTaskStream } from '@/api/client'
+import { closeErrorModal, showErrorModal } from '@/composables/useErrorModal'
 import type { CreateTaskRequest, DN11Match, NodeTaskResult, ProbeType, TaskSnapshot, TaskStatus } from '@/types/api'
+import { toFriendlyError, type FriendlyError } from '@/utils/errors'
 import { extractPrimaryLatencyMs } from '@/utils/format'
 
 export interface ContinuousTickPoint {
@@ -73,13 +75,35 @@ export function useProbeTask() {
   const continuousSession = ref<ContinuousSession | null>(null)
   const running = ref(false)
   const continuous = ref(false)
-  const errorMsg = ref('')
+  const error = ref<FriendlyError | null>(null)
 
   let closeStream: (() => void) | null = null
   let nextRunTimer: number | undefined
   let elapsedTimer: number | undefined
   let lastReq: CreateTaskRequest | null = null
+  let lastContinuousOpts: ContinuousOptions = {}
   let activeTaskID = ''
+  let continuousErrorNotified = false
+
+  function presentError(err: FriendlyError, withRetry = false) {
+    error.value = err
+    showErrorModal(err, {
+      onRetry: withRetry && err.retryable ? () => void retryLast() : undefined
+    })
+  }
+
+  function setError(err: FriendlyError | null) {
+    error.value = err
+    if (err) {
+      showErrorModal(err)
+    } else {
+      closeErrorModal()
+    }
+  }
+
+  function clearError() {
+    error.value = null
+  }
 
   function cleanupStream() {
     if (closeStream) {
@@ -135,7 +159,7 @@ export function useProbeTask() {
 
   async function executeSingleOnce(req: CreateTaskRequest) {
     cleanupStream()
-    errorMsg.value = ''
+    error.value = null
     running.value = true
 
     try {
@@ -215,13 +239,13 @@ export function useProbeTask() {
           running.value = false
           cleanupStream()
         },
-        onError(msg) {
-          errorMsg.value = msg
+        onError(friendlyErr) {
+          presentError(friendlyErr, true)
           running.value = false
         }
       })
     } catch (err) {
-      errorMsg.value = err instanceof Error ? err.message : '创建任务失败'
+      presentError(toFriendlyError(err, { action: '发起探测任务', probeType: req.type }), true)
       running.value = false
     }
   }
@@ -352,10 +376,12 @@ export function useProbeTask() {
     const maxRounds = Math.max(0, options.maxRounds ?? 0)
 
     mode.value = 'continuous'
-    errorMsg.value = ''
+    error.value = null
+    continuousErrorNotified = false
     running.value = true
     continuous.value = true
     lastReq = req
+    lastContinuousOpts = { intervalSec, maxRounds }
 
     continuousSession.value = {
       probeType: req.type,
@@ -415,7 +441,8 @@ export function useProbeTask() {
       const created = await createTask(tickReq)
       if (!session.active) return
       activeTaskID = created.task_id
-      errorMsg.value = ''
+      error.value = null
+      continuousErrorNotified = false
 
       for (const r of Object.values(created.results)) {
         ensureContinuousNode(session, r)
@@ -457,22 +484,66 @@ export function useProbeTask() {
           cleanupStream()
           scheduleNext()
         },
-        onError(msg) {
+        onError(friendlyErr) {
           if (finished) return
           finished = true
-          errorMsg.value = msg
+          const enriched: FriendlyError = {
+            ...friendlyErr,
+            suggestion: friendlyErr.suggestion
+              ? `${friendlyErr.suggestion} 持续测试将自动尝试下一轮。`
+              : '持续测试将自动尝试下一轮探测。'
+          }
+          error.value = enriched
+          if (!continuousErrorNotified) {
+            continuousErrorNotified = true
+            showErrorModal(enriched, {
+              retryLabel: '立即重试',
+              onRetry: () => void runContinuousTick()
+            })
+          }
           cleanupStream()
           scheduleNext()
         }
       })
     } catch (err) {
-      errorMsg.value = err instanceof Error ? err.message : '持续探测请求失败'
+      const friendly = toFriendlyError(err, { action: '持续探测', probeType: tickReq.type })
       cleanupStream()
+      // Stop loop immediately for non-retryable validation or policy errors
+      if (friendly.code === 'VALIDATION' || friendly.code === 'POLICY_BLOCKED') {
+        presentError(friendly, false)
+        stopContinuousLoop()
+        running.value = false
+        return
+      }
+      const retryDelaySec = Math.max(2, session.intervalSec)
+      const enriched: FriendlyError = {
+        ...friendly,
+        suggestion: friendly.suggestion
+          ? `${friendly.suggestion}（将在 ${retryDelaySec} 秒后自动重试）`
+          : `系统将在 ${retryDelaySec} 秒后自动重试下一轮。`
+      }
+      error.value = enriched
+      if (!continuousErrorNotified) {
+        continuousErrorNotified = true
+        showErrorModal(enriched, {
+          retryLabel: '立即重试',
+          onRetry: () => void runContinuousTick()
+        })
+      }
       if (session.active && !session.paused) {
         nextRunTimer = window.setTimeout(() => {
           void runContinuousTick()
-        }, Math.max(2000, session.intervalSec * 1000))
+        }, retryDelaySec * 1000)
       }
+    }
+  }
+
+  async function retryLast() {
+    if (!lastReq) return
+    if (mode.value === 'continuous') {
+      await startContinuous(lastReq, lastContinuousOpts)
+    } else {
+      await startSingle(lastReq)
     }
   }
 
@@ -549,7 +620,10 @@ export function useProbeTask() {
     resultsList,
     running,
     continuous,
-    errorMsg,
+    error,
+    setError,
+    clearError,
+    retryLast,
     startSingle,
     startContinuous,
     pauseContinuous,

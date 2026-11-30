@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
+import ErrorModal from '@/components/ErrorModal.vue'
 import { useNodes } from '@/composables/useNodes'
 
 const route = useRoute()
@@ -45,5 +46,7 @@ const { meta, onlineNodes } = useNodes()
     <main class="container">
       <RouterView />
     </main>
+
+    <ErrorModal />
   </div>
 </template>

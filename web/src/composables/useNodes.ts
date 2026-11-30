@@ -1,26 +1,48 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fetchMeta, fetchNodes } from '@/api/client'
+import { showErrorModal } from '@/composables/useErrorModal'
 import type { MetaInfo, PublicNodeInfo } from '@/types/api'
+import { toFriendlyError, type FriendlyError } from '@/utils/errors'
 
 const nodes = ref<PublicNodeInfo[]>([])
 const meta = ref<MetaInfo | null>(null)
 const loading = ref(false)
-const loadError = ref('')
+const loadError = ref<FriendlyError | null>(null)
+let hasNotifiedLoadError = false
 let refCount = 0
 let timer: number | undefined
 
-async function refresh() {
+async function refresh(manual = false) {
   loading.value = true
   try {
     const [nodeList, metaData] = await Promise.all([fetchNodes(), fetchMeta()])
     nodes.value = nodeList
     meta.value = metaData
-    loadError.value = ''
+    loadError.value = null
+    hasNotifiedLoadError = false
   } catch (err) {
-    loadError.value = err instanceof Error ? err.message : '加载节点失败'
+    const friendly = toFriendlyError(err, { action: '获取监测点列表' })
+    loadError.value = friendly
+    // Only pop modal on first failure or explicit manual retry to avoid 10s polling spam
+    if (manual || !hasNotifiedLoadError) {
+      hasNotifiedLoadError = true
+      const isAdminPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')
+      if (!isAdminPath) {
+        showErrorModal(friendly, {
+          retryLabel: '重新连接',
+          onRetry: () => {
+            void refresh(true)
+          }
+        })
+      }
+    }
   } finally {
     loading.value = false
   }
+}
+
+function clearLoadError() {
+  loadError.value = null
 }
 
 export function useNodes() {
@@ -69,6 +91,7 @@ export function useNodes() {
     groups,
     loading,
     loadError,
+    clearLoadError,
     refresh
   }
 }

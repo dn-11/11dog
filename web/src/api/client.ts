@@ -13,60 +13,77 @@ import type {
   TaskEvent,
   TaskSnapshot
 } from '@/types/api'
+import { ApiError, type FriendlyError } from '@/utils/errors'
 
-async function parseError(resp: Response): Promise<string> {
+async function parseErrorResponse(resp: Response): Promise<ApiError> {
+  let rawMessage = ''
   try {
     const data = (await resp.json()) as { error?: string }
-    if (data?.error) return data.error
+    if (data?.error) {
+      rawMessage = data.error
+    }
   } catch {
     // ignore JSON decode error
   }
-  return `请求失败 (HTTP ${resp.status})`
+  const fallback = `HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`
+  return new ApiError(rawMessage || fallback, {
+    status: resp.status,
+    rawMessage: rawMessage || fallback
+  })
+}
+
+async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  let resp: Response
+  try {
+    resp = await fetch(input, init)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network request failed'
+    throw new ApiError(msg, { isNetworkError: true, rawMessage: msg })
+  }
+  if (!resp.ok) {
+    throw await parseErrorResponse(resp)
+  }
+  return resp
 }
 
 export async function fetchMeta(): Promise<MetaInfo> {
-  const resp = await fetch('/api/v1/meta')
-  if (!resp.ok) throw new Error(await parseError(resp))
+  const resp = await apiFetch('/api/v1/meta')
   return (await resp.json()) as MetaInfo
 }
 
 export async function fetchNodes(): Promise<PublicNodeInfo[]> {
-  const resp = await fetch('/api/v1/nodes')
-  if (!resp.ok) throw new Error(await parseError(resp))
+  const resp = await apiFetch('/api/v1/nodes')
   const data = (await resp.json()) as { nodes: PublicNodeInfo[] }
   return data.nodes ?? []
 }
 
 export async function fetchAdminOverview(adminToken: string): Promise<AdminOverview> {
-  const resp = await fetch('/api/v1/admin/overview', {
+  const resp = await apiFetch('/api/v1/admin/overview', {
     headers: { 'X-Admin-Token': adminToken }
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as AdminOverview
 }
 
 export async function fetchAdminNodes(adminToken: string): Promise<AdminNodeInfo[]> {
-  const resp = await fetch('/api/v1/admin/nodes', {
+  const resp = await apiFetch('/api/v1/admin/nodes', {
     headers: { 'X-Admin-Token': adminToken }
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   const data = (await resp.json()) as { nodes: AdminNodeInfo[] }
   return data.nodes ?? []
 }
 
 export async function disconnectAdminNode(adminToken: string, nodeID: string): Promise<void> {
-  const resp = await fetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}/disconnect`, {
+  await apiFetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}/disconnect`, {
     method: 'POST',
     headers: { 'X-Admin-Token': adminToken }
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
 }
 
 export async function createAdminNode(
   adminToken: string,
   req: AdminCreateNodeRequest
 ): Promise<AdminNodeInfo> {
-  const resp = await fetch('/api/v1/admin/nodes', {
+  const resp = await apiFetch('/api/v1/admin/nodes', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -74,7 +91,6 @@ export async function createAdminNode(
     },
     body: JSON.stringify(req)
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as AdminNodeInfo
 }
 
@@ -83,7 +99,7 @@ export async function updateAdminNode(
   nodeID: string,
   req: AdminUpdateNodeRequest
 ): Promise<AdminNodeInfo> {
-  const resp = await fetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}`, {
+  const resp = await apiFetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -91,25 +107,22 @@ export async function updateAdminNode(
     },
     body: JSON.stringify(req)
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as AdminNodeInfo
 }
 
 export async function rotateAdminNodeCreds(adminToken: string, nodeID: string): Promise<AdminNodeInfo> {
-  const resp = await fetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}/rotate-creds`, {
+  const resp = await apiFetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}/rotate-creds`, {
     method: 'POST',
     headers: { 'X-Admin-Token': adminToken }
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as AdminNodeInfo
 }
 
 export async function deleteAdminNode(adminToken: string, nodeID: string): Promise<void> {
-  const resp = await fetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}`, {
+  await apiFetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}`, {
     method: 'DELETE',
     headers: { 'X-Admin-Token': adminToken }
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
 }
 
 export async function triggerAdminNodeUpdate(
@@ -117,7 +130,7 @@ export async function triggerAdminNodeUpdate(
   nodeID: string,
   req: AdminTriggerUpdateRequest = {}
 ): Promise<AdminUpdateNodeResult> {
-  const resp = await fetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}/update`, {
+  const resp = await apiFetch(`/api/v1/admin/nodes/${encodeURIComponent(nodeID)}/update`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -125,7 +138,6 @@ export async function triggerAdminNodeUpdate(
     },
     body: JSON.stringify(req)
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as AdminUpdateNodeResult
 }
 
@@ -133,7 +145,7 @@ export async function triggerAdminBatchUpdate(
   adminToken: string,
   req: AdminTriggerUpdateRequest = {}
 ): Promise<AdminBatchUpdateResponse> {
-  const resp = await fetch('/api/v1/admin/nodes/update', {
+  const resp = await apiFetch('/api/v1/admin/nodes/update', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -141,15 +153,13 @@ export async function triggerAdminBatchUpdate(
     },
     body: JSON.stringify(req)
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as AdminBatchUpdateResponse
 }
 
 export async function fetchAdminTargetPolicy(adminToken: string): Promise<TargetPolicy> {
-  const resp = await fetch('/api/v1/admin/target-policy', {
+  const resp = await apiFetch('/api/v1/admin/target-policy', {
     headers: { 'X-Admin-Token': adminToken }
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as TargetPolicy
 }
 
@@ -157,7 +167,7 @@ export async function updateAdminTargetPolicy(
   adminToken: string,
   policy: TargetPolicy
 ): Promise<TargetPolicy> {
-  const resp = await fetch('/api/v1/admin/target-policy', {
+  const resp = await apiFetch('/api/v1/admin/target-policy', {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -165,31 +175,27 @@ export async function updateAdminTargetPolicy(
     },
     body: JSON.stringify(policy)
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as TargetPolicy
 }
 
 export async function createTask(req: CreateTaskRequest): Promise<TaskSnapshot> {
-  const resp = await fetch('/api/v1/tasks', {
+  const resp = await apiFetch('/api/v1/tasks', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req)
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as TaskSnapshot
 }
 
 export async function fetchTask(taskID: string): Promise<TaskSnapshot> {
-  const resp = await fetch(`/api/v1/tasks/${encodeURIComponent(taskID)}`)
-  if (!resp.ok) throw new Error(await parseError(resp))
+  const resp = await apiFetch(`/api/v1/tasks/${encodeURIComponent(taskID)}`)
   return (await resp.json()) as TaskSnapshot
 }
 
 export async function cancelTask(taskID: string): Promise<TaskSnapshot> {
-  const resp = await fetch(`/api/v1/tasks/${encodeURIComponent(taskID)}/cancel`, {
+  const resp = await apiFetch(`/api/v1/tasks/${encodeURIComponent(taskID)}/cancel`, {
     method: 'POST'
   })
-  if (!resp.ok) throw new Error(await parseError(resp))
   return (await resp.json()) as TaskSnapshot
 }
 
@@ -198,7 +204,7 @@ export interface StreamCallbacks {
   onProgress: (ev: TaskEvent) => void
   onResult: (ev: TaskEvent) => void
   onDone: (snap: TaskSnapshot) => void
-  onError?: (err: string) => void
+  onError?: (err: FriendlyError) => void
 }
 
 export function subscribeTaskStream(taskID: string, cb: StreamCallbacks): () => void {
@@ -242,7 +248,17 @@ export function subscribeTaskStream(taskID: string, cb: StreamCallbacks): () => 
 
   es.onerror = () => {
     if (!finished && es.readyState === EventSource.CLOSED) {
-      cb.onError?.('实时结果流连接中断')
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+      cb.onError?.({
+        code: 'STREAM',
+        severity: 'warning',
+        title: offline ? '网络连接已断开' : '实时结果流连接中断',
+        message: offline
+          ? '您的设备已离线，无法继续接收探测节点的实时返回数据。'
+          : '与服务端的实时推送连接（SSE）意外中断，部分节点的后续结果可能未完整送达。',
+        suggestion: '请检查网络状态后点击重试，重新发起探测。',
+        retryable: true
+      })
     }
   }
 

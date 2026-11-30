@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { showErrorModal } from '@/composables/useErrorModal'
 import type { NodeTaskResult, ProbeType } from '@/types/api'
+import { formatProbeError } from '@/utils/errors'
 import {
   extractPrimaryLatencyMs,
   formatBytes,
@@ -24,6 +26,21 @@ const statusTab = ref<'all' | 'ok' | 'fail' | 'overload'>('all')
 const keyword = ref('')
 const sortKey = ref<'node' | 'latency' | 'loss' | 'status'>('latency')
 const sortAsc = ref(true)
+
+function getRowError(row: NodeTaskResult) {
+  return formatProbeError(row.error_message, row.status)
+}
+
+function openNodeErrorModal(row: NodeTaskResult) {
+  const err = getRowError(row)
+  showErrorModal({
+    code: 'UNKNOWN',
+    severity: row.status === 'timeout' || row.status === 'overloaded' || row.status === 'expired' ? 'warning' : 'error',
+    title: `${row.node_name} · ${statusLabel(row.status)}`,
+    message: err.summary,
+    detail: err.detail
+  })
+}
 
 function toggleSort(key: 'node' | 'latency' | 'loss' | 'status') {
   if (sortKey.value === key) {
@@ -186,8 +203,18 @@ function pctWidth(part: number, total: number): string {
               <span class="badge" :class="statusBadgeClass(row.status)">
                 {{ statusLabel(row.status) }}
               </span>
-              <div v-if="row.error_message && row.status !== 'completed'" class="err-hint">
-                {{ row.error_message }}
+              <div v-if="row.status !== 'completed' && getRowError(row).summary" class="err-hint">
+                <span :title="getRowError(row).detail || getRowError(row).summary">
+                  {{ getRowError(row).summary }}
+                </span>
+                <button
+                  v-if="getRowError(row).detail"
+                  type="button"
+                  class="err-detail-btn"
+                  @click="openNodeErrorModal(row)"
+                >
+                  详情
+                </button>
               </div>
             </td>
 
@@ -443,10 +470,37 @@ function pctWidth(part: number, total: number): string {
 }
 
 .err-hint {
-  font-size: 11px;
+  font-size: 11.5px;
   color: #b91c1c;
-  max-width: 190px;
-  margin-top: 2px;
+  max-width: 220px;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.err-detail-btn {
+  margin-left: 4px;
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: #64748b;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.err-detail-btn:hover {
+  color: #0f172a;
+}
+
+.err-detail-raw {
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #7f1d1d;
+  font-size: 10.5px;
+  word-break: break-all;
 }
 
 .ip-val {

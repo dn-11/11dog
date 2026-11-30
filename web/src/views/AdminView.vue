@@ -13,7 +13,9 @@ import {
   updateAdminNode,
   updateAdminTargetPolicy
 } from '@/api/client'
+import { showErrorModal } from '@/composables/useErrorModal'
 import type { AdminNodeInfo, AdminOverview, TargetPolicy } from '@/types/api'
+import { createValidationError, toFriendlyError } from '@/utils/errors'
 
 type AdminSection = 'overview' | 'nodes' | 'updates' | 'policy'
 type DeployTab = 'systemd' | 'docker' | 'creds' | 'yaml' | 'uninstall'
@@ -23,10 +25,9 @@ const TOKEN_STORAGE_KEY = '11dog_admin_token'
 const tokenInput = ref('')
 const adminToken = ref('')
 const authenticated = ref(false)
-const authError = ref('')
 const loading = ref(false)
 const actionMsg = ref('')
-const actionErr = ref('')
+let hasNotifiedSyncError = false
 
 const activeSection = ref<AdminSection>('overview')
 const overview = ref<AdminOverview | null>(null)
@@ -190,7 +191,6 @@ const dockerComposeAgentYaml = computed(() => {
 
 function clearBanners() {
   actionMsg.value = ''
-  actionErr.value = ''
 }
 
 function switchSection(section: AdminSection) {
@@ -198,9 +198,8 @@ function switchSection(section: AdminSection) {
   clearBanners()
 }
 
-async function loadData(token: string): Promise<boolean> {
+async function loadData(token: string, options: { manual?: boolean } = {}): Promise<boolean> {
   loading.value = true
-  authError.value = ''
   try {
     const [ov, nodeList, pol] = await Promise.all([
       fetchAdminOverview(token),
@@ -209,6 +208,7 @@ async function loadData(token: string): Promise<boolean> {
     ])
     overview.value = ov
     nodes.value = nodeList
+    hasNotifiedSyncError = false
     const onlineSet = new Set(nodeList.filter((n) => n.status === 'online').map((n) => n.id))
     selectedUpdateNodeIDs.value = selectedUpdateNodeIDs.value.filter((id) => onlineSet.has(id))
 
@@ -232,9 +232,29 @@ async function loadData(token: string): Promise<boolean> {
     }
     return true
   } catch (err) {
-    authError.value = err instanceof Error ? err.message : '认证失败'
-    if (!authenticated.value) {
+    const friendly = toFriendlyError(err, {
+      action: authenticated.value ? '同步控制台数据' : '登录管理后台'
+    })
+    if (!authenticated.value || friendly.code === 'AUTH') {
+      authenticated.value = false
       sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+      showErrorModal(friendly, {
+        retryLabel: '重试登录',
+        onRetry: friendly.retryable ? () => void loadData(token, { manual: true }) : undefined
+      })
+    } else if (options.manual || !hasNotifiedSyncError) {
+      hasNotifiedSyncError = true
+      showErrorModal(
+        {
+          ...friendly,
+          severity: 'warning',
+          title: '控制台数据同步失败'
+        },
+        {
+          retryLabel: '立即同步',
+          onRetry: () => void loadData(adminToken.value, { manual: true })
+        }
+      )
     }
     return false
   } finally {
@@ -244,8 +264,11 @@ async function loadData(token: string): Promise<boolean> {
 
 async function handleLogin() {
   const t = tokenInput.value.trim()
-  if (!t) return
-  await loadData(t)
+  if (!t) {
+    showErrorModal(createValidationError('请输入 Admin Token', '管理员访问令牌不能为空。'))
+    return
+  }
+  await loadData(t, { manual: true })
 }
 
 function handleLogout() {
@@ -253,12 +276,13 @@ function handleLogout() {
   adminToken.value = ''
   tokenInput.value = ''
   authenticated.value = false
+  hasNotifiedSyncError = false
+  clearBanners()
   overview.value = null
   nodes.value = []
 }
 
 function openCreateModal() {
-  actionErr.value = ''
   createForm.value = {
     name: '',
     region: '华东',
@@ -272,6 +296,10 @@ function openCreateModal() {
 
 async function submitCreateNode() {
   clearBanners()
+  if (!createForm.value.name.trim()) {
+    showErrorModal(createValidationError('请输入节点名称', '节点名称为必填项，用于在前台识别该监测点。'))
+    return
+  }
   try {
     const created = await createAdminNode(adminToken.value, {
       name: createForm.value.name.trim(),
@@ -287,12 +315,11 @@ async function submitCreateNode() {
     await loadData(adminToken.value)
     openDeployModal(created)
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '创建节点失败'
+    showErrorModal(toFriendlyError(err, { action: '创建节点' }))
   }
 }
 
 function openEditModal(n: AdminNodeInfo) {
-  actionErr.value = ''
   editingNode.value = n
   editForm.value = {
     name: n.name,
@@ -308,6 +335,10 @@ function openEditModal(n: AdminNodeInfo) {
 async function submitEditNode() {
   if (!editingNode.value) return
   clearBanners()
+  if (!editForm.value.name.trim()) {
+    showErrorModal(createValidationError('请输入节点名称', '节点名称不能为空。'))
+    return
+  }
   try {
     const updated = await updateAdminNode(adminToken.value, editingNode.value.id, {
       name: editForm.value.name.trim(),
@@ -322,7 +353,7 @@ async function submitEditNode() {
     actionMsg.value = `已更新节点「${updated.name}」配置`
     await loadData(adminToken.value)
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '更新节点失败'
+    showErrorModal(toFriendlyError(err, { action: '更新节点配置' }))
   }
 }
 
@@ -347,7 +378,7 @@ async function handleRotateCreds(n: AdminNodeInfo) {
     await loadData(adminToken.value)
     openDeployModal(updated)
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '重新签发凭据失败'
+    showErrorModal(toFriendlyError(err, { action: '重新签发凭据' }))
   }
 }
 
@@ -360,7 +391,7 @@ async function handleDisconnect(n: AdminNodeInfo) {
       void loadData(adminToken.value)
     }, 800)
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '操作失败'
+    showErrorModal(toFriendlyError(err, { action: '断开节点连接' }))
   }
 }
 
@@ -374,7 +405,7 @@ async function handleDelete(n: AdminNodeInfo) {
     actionMsg.value = `节点「${n.name}」已从数据库删除`
     await loadData(adminToken.value)
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '删除失败'
+    showErrorModal(toFriendlyError(err, { action: '删除节点' }))
   }
 }
 
@@ -394,7 +425,6 @@ function selectOutdatedForUpdate() {
 }
 
 function openUpdateModal(n: AdminNodeInfo | null, nodeIDs: string[] = []) {
-  actionErr.value = ''
   updateTargetNode.value = n
   updateTargetNodeIDs.value = n ? [] : [...nodeIDs]
   updateForm.value = {
@@ -438,7 +468,7 @@ async function submitAgentUpdate() {
       void loadData(adminToken.value)
     }, 600)
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '下发更新失败'
+    showErrorModal(toFriendlyError(err, { action: '下发 Agent 更新' }))
   } finally {
     updatingPush.value = false
   }
@@ -475,7 +505,7 @@ async function saveTargetPolicy() {
       ? `全局目标限制已保存并实时生效（允许 ${allowRules.length} 条，禁止 ${denyRules.length} 条）`
       : '全局目标限制已关闭并保存'
   } catch (err) {
-    actionErr.value = err instanceof Error ? err.message : '保存目标限制策略失败'
+    showErrorModal(toFriendlyError(err, { action: '保存目标访问策略' }))
   } finally {
     policySaving.value = false
   }
@@ -588,9 +618,6 @@ onUnmounted(() => {
               {{ loading ? '验证中...' : '进入后台' }}
             </button>
           </form>
-          <div v-if="authError" class="error-banner" style="margin-top: 12px; margin-bottom: 0">
-            {{ authError }}
-          </div>
         </div>
       </div>
     </div>
@@ -658,7 +685,7 @@ onUnmounted(() => {
             type="button"
             class="btn btn-outline btn-sm sidebar-btn"
             :disabled="loading"
-            @click="loadData(adminToken)"
+            @click="loadData(adminToken, { manual: true })"
           >
             {{ loading ? '同步中...' : '立即刷新' }}
           </button>
@@ -671,7 +698,6 @@ onUnmounted(() => {
       <!-- Right Main Workspace -->
       <section class="admin-main">
         <div v-if="actionMsg" class="info-banner">{{ actionMsg }}</div>
-        <div v-if="actionErr" class="error-banner">{{ actionErr }}</div>
 
         <!-- SECTION 1: OVERVIEW -->
         <template v-if="activeSection === 'overview'">
