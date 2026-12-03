@@ -13,29 +13,43 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-func runTraceroute(ctx context.Context, target string, p model.TracerouteParams, onProgress ProgressFunc) (string, *model.TracerouteResult, model.TaskStatus, error) {
+type rawICMPConn interface {
+	SetTTL(ttl int) error
+	WriteTo(b []byte, dst net.Addr) (int, error)
+	SetReadDeadline(t time.Time) error
+	ReadFrom(b []byte) (int, net.Addr, error)
+	Close() error
+}
+
+type realRawICMPConn struct {
+	*icmp.PacketConn
+}
+
+func (c realRawICMPConn) SetTTL(ttl int) error {
+	return c.IPv4PacketConn().SetTTL(ttl)
+}
+
+var openRawICMPFn = func() (rawICMPConn, error) {
+	c, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		return nil, err
+	}
+	return realRawICMPConn{c}, nil
+}
+
+func runTraceroute(ctx context.Context, target string, onProgress ProgressFunc) (string, *model.TracerouteResult, model.TaskStatus, error) {
 	addr, err := resolveHost(ctx, target)
 	if err != nil {
 		return "", nil, model.StatusError, err
 	}
 	resolvedIP := addr.String()
 
-	maxHops := int(p.MaxHops)
-	if maxHops <= 0 {
-		maxHops = 30
-	}
-	if maxHops > 64 {
-		maxHops = 64
-	}
-	queriesPerHop := int(p.QueriesPerHop)
-	if queriesPerHop <= 0 {
+	const (
+		maxHops       = 30
 		queriesPerHop = 3
-	}
-	if queriesPerHop > 5 {
-		queriesPerHop = 5
-	}
+	)
 
-	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	conn, err := openRawICMPFn()
 	if err != nil {
 		return resolvedIP, nil, model.StatusError, fmt.Errorf("traceroute requires raw ICMP socket (CAP_NET_RAW): %w", err)
 	}
@@ -62,7 +76,7 @@ func runTraceroute(ctx context.Context, target string, p model.TracerouteParams,
 			break
 		}
 
-		if err := conn.IPv4PacketConn().SetTTL(ttl); err != nil {
+		if err := conn.SetTTL(ttl); err != nil {
 			return resolvedIP, nil, model.StatusError, err
 		}
 

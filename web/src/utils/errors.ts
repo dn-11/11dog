@@ -120,7 +120,7 @@ export function toFriendlyError(err: unknown, ctx: ErrorContext = {}): FriendlyE
       severity: 'warning',
       title: '操作过于频繁',
       message: '您的请求速率触发了系统限流保护，请稍作等待后再试。',
-      suggestion: '若正在进行持续测试，建议适当调大探测间隔（如 3 秒或 5 秒）。',
+      suggestion: '请稍作等待后重试；若正在进行持续测试，可先点击暂停后再继续。',
       detail: raw || undefined,
       retryable: true
     }
@@ -167,12 +167,15 @@ export function toFriendlyError(err: unknown, ctx: ErrorContext = {}): FriendlyE
 
   // 6. Target policy blocked
   if (/命中全局禁止规则|不在全局允许的测试范围内/i.test(cleaned)) {
+    const isDnsServerPolicy = /dns[\s_]?server|DNS\s*服务器/i.test(cleaned)
     return {
       code: 'POLICY_BLOCKED',
       severity: 'warning',
-      title: '目标地址受访问策略限制',
+      title: isDnsServerPolicy ? 'DNS 服务器受访问策略限制' : '目标地址受访问策略限制',
       message: cleaned,
-      suggestion: '请更换在允许范围内的 DN11 测试目标，或联系站点管理员调整目标访问策略。',
+      suggestion: isDnsServerPolicy
+        ? '请更换在允许范围内的 DN11 DNS 服务器 IP（或留空使用默认服务器），或联系站点管理员调整目标访问策略。'
+        : '请更换在允许范围内的 DN11 测试目标，或联系站点管理员调整目标访问策略。',
       detail: raw !== cleaned ? raw : undefined,
       retryable: false
     }
@@ -292,6 +295,17 @@ function mapValidationBackendMessage(cleaned: string, raw: string): FriendlyErro
   }
   if (/unsupported dns record type/i.test(cleaned)) {
     return createValidationError('不支持的 DNS 记录类型', '请从下拉列表中选择有效的记录类型（如 A、CNAME、MX、TXT）。')
+  }
+  if (/dns[\s_]?server|DNS\s*服务器/i.test(cleaned)) {
+    const hasChinese = /[\u4e00-\u9fff]/.test(cleaned)
+    return {
+      ...createValidationError(
+        'DNS 服务器 IP 无效',
+        hasChinese ? cleaned : '指定的 DNS 服务器必须是合法的 IPv4 地址（不支持域名、端口、IPv6 或 CIDR）。',
+        '请输入合法的 IPv4 地址（例如 172.16.255.53），或留空使用默认 DNS 服务器。'
+      ),
+      detail: raw !== cleaned ? raw : undefined
+    }
   }
   if (/target exceeds maximum length/i.test(cleaned)) {
     return createValidationError('目标地址过长', '输入的目标长度超出系统限制，请精简后重试。')
@@ -413,7 +427,7 @@ export function formatProbeError(raw?: string, status?: TaskStatus): FriendlyPro
   // TLS / HTTPS errors
   if (/x509:|certificate|tls:/i.test(text)) {
     if (/unknown authority|self-signed|not trusted/i.test(text)) {
-      return { summary: 'TLS 证书不受信任（可勾选忽略自签证书）', detail: text }
+      return { summary: 'TLS 证书不受信任（证书无效或为自签证书）', detail: text }
     }
     if (/expired/i.test(text)) {
       return { summary: '目标 HTTPS 证书已过期', detail: text }
@@ -477,10 +491,16 @@ export function isLikelyIPv6(input: string): boolean {
   return (trimmed.match(/:/g)?.length ?? 0) >= 2
 }
 
+const STRICT_IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
+
+export function isValidIPv4(input: string): boolean {
+  return STRICT_IPV4_RE.test(input)
+}
+
 export function validateProbeTarget(
   probeType: 'ping' | 'tcping' | 'http' | 'traceroute' | 'dns',
   rawTarget: string,
-  options: { port?: number; selectedNodeCount?: number; onlineNodeCount?: number } = {}
+  options: { port?: number; dnsServer?: string; selectedNodeCount?: number; onlineNodeCount?: number } = {}
 ): FriendlyError | null {
   const target = rawTarget.trim()
   if (!target) {
@@ -526,6 +546,33 @@ export function validateProbeTarget(
         '请输入合法的 HTTP/HTTPS 网址。',
         '例如：https://service.dn11 或 http://172.16.1.10:8080/health'
       )
+    }
+  }
+
+  if (probeType === 'dns' && options.dnsServer !== undefined) {
+    const dnsServer = options.dnsServer.trim()
+    if (dnsServer !== '') {
+      if (/\s/.test(dnsServer)) {
+        return createValidationError(
+          'DNS 服务器地址包含空格',
+          'DNS 服务器 IP 地址中不能包含空格或换行符。',
+          '请输入合法的 IPv4 地址（例如 172.16.255.53），或留空使用默认 DNS 服务器。'
+        )
+      }
+      if (isLikelyIPv6(dnsServer)) {
+        return createValidationError(
+          '暂不支持 IPv6 DNS 服务器',
+          'DN11 DNS 查询目前仅支持 IPv4 地址作为 DNS 服务器。',
+          '请输入合法的 IPv4 地址（例如 172.16.255.53），或留空使用默认 DNS 服务器。'
+        )
+      }
+      if (!isValidIPv4(dnsServer)) {
+        return createValidationError(
+          'DNS 服务器 IP 格式无效',
+          `“${dnsServer}”不是有效的 IPv4 地址（不支持域名、端口号、CIDR 或前导零）。`,
+          '请输入合法的 IPv4 地址（例如 172.16.255.53），或留空使用默认 DNS 服务器。'
+        )
+      }
     }
   }
 

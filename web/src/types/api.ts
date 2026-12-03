@@ -30,7 +30,7 @@ export interface PublicNodeInfo {
 export interface MetaInfo {
   site_title: string
   network_name: string
-  online_nodes: number
+  continuous_interval_sec: number
 }
 
 export interface AgentUpdateState {
@@ -135,42 +135,26 @@ export interface AdminOverview {
   subtasks_completed_total: number
 }
 
-export interface PingParams {
-  count?: number
-  interval_ms?: number
-  packet_size?: number
-}
-
 export interface TcpingParams {
   port: number
-  count?: number
-  interval_ms?: number
 }
 
 export interface HTTPParams {
   method?: string
-  host_header?: string
-  headers?: Record<string, string>
-  follow_redirects?: boolean
-  insecure_skip_verify?: boolean
-}
-
-export interface TracerouteParams {
-  max_hops?: number
-  queries_per_hop?: number
 }
 
 export interface DNSParams {
   record_type?: string
+  dns_server?: string
 }
 
 export interface ProbeParams {
-  ping?: PingParams
   tcping?: TcpingParams
   http?: HTTPParams
-  traceroute?: TracerouteParams
   dns?: DNSParams
 }
+
+export type TaskMode = 'single' | 'continuous'
 
 export interface CreateTaskRequest {
   type: ProbeType
@@ -178,7 +162,7 @@ export interface CreateTaskRequest {
   node_ids?: string[]
   regions?: string[]
   groups?: string[]
-  timeout_ms?: number
+  mode?: TaskMode
   params?: ProbeParams
 }
 
@@ -258,6 +242,7 @@ export interface DNSRecord {
 }
 
 export interface DNSResult {
+  server_used?: string
   query_time_ms: number
   rcode: string
   records: DNSRecord[]

@@ -23,14 +23,7 @@ func runTcping(ctx context.Context, target string, p model.TcpingParams) (string
 	}
 	resolvedIP := addr.String()
 
-	count := int(p.Count)
-	if count <= 0 {
-		count = 4
-	}
-	interval := time.Duration(p.IntervalMs) * time.Millisecond
-	if interval <= 0 {
-		interval = 300 * time.Millisecond
-	}
+	const count = 1
 
 	const network = "tcp4"
 	dialAddr := net.JoinHostPort(resolvedIP, strconv.Itoa(int(p.Port)))
@@ -66,13 +59,6 @@ func runTcping(ctx context.Context, target string, p model.TcpingParams) (string
 			rtts = append(rtts, rttMs)
 		} else if isConnRefused(err) {
 			refusedCount++
-		}
-
-		if i < count-1 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(interval):
-			}
 		}
 	}
 

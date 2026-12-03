@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +24,12 @@ import (
 	"github.com/google/uuid"
 )
 
-const fixedDN11DNSServer = "172.16.255.53"
+const (
+	continuousIntervalSec = 1
+	defaultProbeTimeoutMs = 15000
+	tracerouteTimeoutMs   = 40000
+	fixedDN11DNSServer    = "172.16.255.53"
+)
 
 var (
 	ErrInvalidRequest   = errors.New("invalid task request")
@@ -126,6 +133,18 @@ func (o *Orchestrator) validateAndNormalize(req *model.CreateTaskRequest) (uint3
 	if !req.Type.IsValid() {
 		return 0, fmt.Errorf("%w: unsupported probe type %q", ErrInvalidRequest, req.Type)
 	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "single"
+	}
+	if mode != "single" && mode != "continuous" {
+		return 0, fmt.Errorf("%w: unsupported mode %q (must be single or continuous)", ErrInvalidRequest, req.Mode)
+	}
+	req.Mode = mode
+	if req.Mode == "continuous" && req.Type != model.ProbePing && req.Type != model.ProbeTcping {
+		return 0, fmt.Errorf("%w: continuous mode is not supported for probe type %q", ErrInvalidRequest, req.Type)
+	}
+
 	req.Target = strings.TrimSpace(req.Target)
 	if req.Target == "" {
 		return 0, fmt.Errorf("%w: target is required", ErrInvalidRequest)
@@ -138,42 +157,61 @@ func (o *Orchestrator) validateAndNormalize(req *model.CreateTaskRequest) (uint3
 			return 0, fmt.Errorf("%w: target contains invalid control characters", ErrInvalidRequest)
 		}
 	}
-	if host := extractTargetHost(req.Target); host != "" {
-		if addr, err := netip.ParseAddr(host); err == nil {
-			if !addr.Unmap().Is4() {
-				return 0, fmt.Errorf("%w: DN11 暂不支持 IPv6 地址探测", ErrInvalidRequest)
-			}
-		}
+
+	if req.Type != model.ProbeTcping && req.Params.Tcping != nil {
+		return 0, fmt.Errorf("%w: params.tcping is only valid for tcping probes", ErrInvalidRequest)
+	}
+	if req.Type != model.ProbeHTTP && req.Params.HTTP != nil {
+		return 0, fmt.Errorf("%w: params.http is only valid for http probes", ErrInvalidRequest)
+	}
+	if req.Type != model.ProbeDNS && req.Params.DNS != nil {
+		return 0, fmt.Errorf("%w: params.dns is only valid for dns probes", ErrInvalidRequest)
 	}
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs == 0 {
-		timeoutMs = o.cfg.Limits.DefaultTimeoutMs
+	if req.Type == model.ProbeHTTP {
+		rawURL := req.Target
+		if !strings.Contains(rawURL, "://") {
+			lower := strings.ToLower(rawURL)
+			if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "data:") ||
+				strings.HasPrefix(lower, "vbscript:") || strings.HasPrefix(lower, "file:") ||
+				strings.HasPrefix(lower, "about:") {
+				return 0, fmt.Errorf("%w: invalid http url %q", ErrInvalidRequest, req.Target)
+			}
+			rawURL = "http://" + rawURL
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) ||
+			u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+			return 0, fmt.Errorf("%w: invalid http url %q", ErrInvalidRequest, req.Target)
+		}
+		if port := u.Port(); port != "" {
+			p, perr := strconv.Atoi(port)
+			if perr != nil || p < 1 || p > 65535 {
+				return 0, fmt.Errorf("%w: invalid http url port %q", ErrInvalidRequest, port)
+			}
+		}
+		u.Scheme = strings.ToLower(u.Scheme)
+		req.Target = u.String()
 	}
-	if timeoutMs > o.cfg.Limits.MaxTimeoutMs {
-		timeoutMs = o.cfg.Limits.MaxTimeoutMs
+
+	host := extractTargetHost(req.Target)
+	if host == "" {
+		return 0, fmt.Errorf("%w: unable to extract host from target", ErrInvalidRequest)
 	}
+	trimmedHost := strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(trimmedHost); err == nil {
+		if !addr.Is4() {
+			return 0, fmt.Errorf("%w: DN11 暂不支持 IPv6 地址探测", ErrInvalidRequest)
+		}
+	} else if isNonCanonicalIPv4Literal(trimmedHost) {
+		return 0, fmt.Errorf("%w: 不支持的非标准 IPv4 地址格式 %q", ErrInvalidRequest, trimmedHost)
+	}
+
+	timeoutMs := uint32(defaultProbeTimeoutMs)
 
 	switch req.Type {
 	case model.ProbePing:
-		if req.Params.Ping == nil {
-			req.Params.Ping = &model.PingParams{}
-		}
-		if req.Params.Ping.Count == 0 {
-			req.Params.Ping.Count = 4
-		} else if req.Params.Ping.Count > 20 {
-			req.Params.Ping.Count = 20
-		}
-		if req.Params.Ping.IntervalMs == 0 {
-			req.Params.Ping.IntervalMs = 300
-		} else if req.Params.Ping.IntervalMs < 100 {
-			req.Params.Ping.IntervalMs = 100
-		}
-		if req.Params.Ping.PacketSize == 0 {
-			req.Params.Ping.PacketSize = 56
-		} else if req.Params.Ping.PacketSize > 1400 {
-			req.Params.Ping.PacketSize = 1400
-		}
+		// Single check and packet size are hardcoded in the ping probe.
 
 	case model.ProbeTcping:
 		if req.Params.Tcping == nil {
@@ -182,27 +220,10 @@ func (o *Orchestrator) validateAndNormalize(req *model.CreateTaskRequest) (uint3
 		if req.Params.Tcping.Port == 0 || req.Params.Tcping.Port > 65535 {
 			return 0, fmt.Errorf("%w: tcping port must be between 1 and 65535", ErrInvalidRequest)
 		}
-		if req.Params.Tcping.Count == 0 {
-			req.Params.Tcping.Count = 4
-		} else if req.Params.Tcping.Count > 20 {
-			req.Params.Tcping.Count = 20
-		}
-		if req.Params.Tcping.IntervalMs == 0 {
-			req.Params.Tcping.IntervalMs = 300
-		} else if req.Params.Tcping.IntervalMs < 100 {
-			req.Params.Tcping.IntervalMs = 100
-		}
 
 	case model.ProbeHTTP:
-		if !strings.HasPrefix(req.Target, "http://") && !strings.HasPrefix(req.Target, "https://") {
-			req.Target = "http://" + req.Target
-		}
-		u, err := url.Parse(req.Target)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return 0, fmt.Errorf("%w: invalid http url %q", ErrInvalidRequest, req.Target)
-		}
 		if req.Params.HTTP == nil {
-			req.Params.HTTP = &model.HTTPParams{FollowRedirects: true}
+			req.Params.HTTP = &model.HTTPParams{}
 		}
 		if req.Params.HTTP.Method == "" {
 			req.Params.HTTP.Method = "GET"
@@ -213,22 +234,7 @@ func (o *Orchestrator) validateAndNormalize(req *model.CreateTaskRequest) (uint3
 		}
 
 	case model.ProbeTraceroute:
-		if req.Params.Traceroute == nil {
-			req.Params.Traceroute = &model.TracerouteParams{}
-		}
-		if req.Params.Traceroute.MaxHops == 0 {
-			req.Params.Traceroute.MaxHops = 30
-		} else if req.Params.Traceroute.MaxHops > 64 {
-			req.Params.Traceroute.MaxHops = 64
-		}
-		if req.Params.Traceroute.QueriesPerHop == 0 {
-			req.Params.Traceroute.QueriesPerHop = 3
-		} else if req.Params.Traceroute.QueriesPerHop > 5 {
-			req.Params.Traceroute.QueriesPerHop = 5
-		}
-		if timeoutMs < 30000 && o.cfg.Limits.MaxTimeoutMs >= 30000 {
-			timeoutMs = 30000
-		}
+		timeoutMs = tracerouteTimeoutMs
 
 	case model.ProbeDNS:
 		if req.Params.DNS == nil {
@@ -244,7 +250,22 @@ func (o *Orchestrator) validateAndNormalize(req *model.CreateTaskRequest) (uint3
 			return 0, fmt.Errorf("%w: unsupported dns record type %q", ErrInvalidRequest, rt)
 		}
 		req.Params.DNS.RecordType = rt
-		req.Params.DNS.DNSServer = fixedDN11DNSServer
+
+		dnsServer := strings.TrimSpace(req.Params.DNS.DNSServer)
+		if dnsServer == "" {
+			req.Params.DNS.DNSServer = fixedDN11DNSServer
+		} else {
+			addr, err := netip.ParseAddr(dnsServer)
+			if err != nil || !addr.Is4() {
+				return 0, fmt.Errorf("%w: dns_server must be a valid IPv4 address", ErrInvalidRequest)
+			}
+			if o.policyMgr != nil {
+				if err := o.policyMgr.CheckIP(addr, "DNS 服务器 IP"); err != nil {
+					return 0, err
+				}
+			}
+			req.Params.DNS.DNSServer = addr.String()
+		}
 	}
 
 	// Enforce global target restrictions (domain wildcards & CIDRs) from in-memory cache.
@@ -528,7 +549,10 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 
 	switch ev.EventType {
 	case "progress":
-		if !cur.Status.IsTerminal() && ev.Status != "" {
+		if cur.Status.IsTerminal() {
+			return rec.snapshot.CompletedNodes >= rec.snapshot.TotalNodes
+		}
+		if ev.Status != "" {
 			cur.Status = ev.Status
 		}
 		if ev.ResolvedIP != "" && cur.ResolvedIP == "" {
@@ -542,7 +566,7 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 			if cur.Traceroute == nil {
 				cur.Traceroute = &model.TracerouteResult{}
 			}
-			hop := *ev.Progress.TracerouteHop
+			hop := cloneTracerouteHop(*ev.Progress.TracerouteHop)
 			if hop.IP != "" && hop.DN11 == nil && o.dn11Reg != nil {
 				hop.DN11 = o.dn11Reg.Lookup(hop.IP)
 			}
@@ -560,7 +584,7 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 					return cur.Traceroute.Hops[i].Hop < cur.Traceroute.Hops[j].Hop
 				})
 			}
-			hopCopy := hop
+			hopCopy := cloneTracerouteHop(hop)
 			outProgress = &model.ProgressPayload{TracerouteHop: &hopCopy}
 		}
 		if ev.Progress != nil && ev.Progress.PingPacket != nil {
@@ -589,14 +613,16 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 			Type:         cur.Type,
 			Status:       cur.Status,
 			ResolvedIP:   cur.ResolvedIP,
-			ResolvedDN11: cur.ResolvedDN11,
+			ResolvedDN11: cloneDN11Match(cur.ResolvedDN11),
 			Progress:     outProgress,
 		}
 
 	case "result":
-		wasTerminal := cur.Status.IsTerminal()
+		if cur.Status.IsTerminal() {
+			return rec.snapshot.CompletedNodes >= rec.snapshot.TotalNodes
+		}
 		if ev.Result != nil {
-			copied := *ev.Result
+			copied := cloneNodeTaskResult(ev.Result)
 			if copied.NodeName == "" {
 				copied.NodeName = cur.NodeName
 			}
@@ -624,8 +650,8 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 					}
 				}
 			}
-			rec.snapshot.Results[ev.NodeID] = &copied
-			if !wasTerminal && copied.Status.IsTerminal() {
+			rec.snapshot.Results[ev.NodeID] = copied
+			if copied.Status.IsTerminal() {
 				switch copied.Status {
 				case model.StatusExpired:
 					o.subtasksExpiredTotal.Add(1)
@@ -635,7 +661,7 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 					o.subtasksCompletedTotal.Add(1)
 				}
 			}
-			resCopy := copied
+			resCopy := cloneNodeTaskResult(copied)
 			outEv = &model.TaskEvent{
 				EventType:    "result",
 				TaskID:       ev.TaskID,
@@ -644,13 +670,23 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 				Type:         copied.Type,
 				Status:       copied.Status,
 				ResolvedIP:   copied.ResolvedIP,
-				ResolvedDN11: copied.ResolvedDN11,
-				Result:       &resCopy,
+				ResolvedDN11: cloneDN11Match(copied.ResolvedDN11),
+				Result:       resCopy,
 			}
 		} else {
 			cur.Status = ev.Status
 			cur.FinishedUnixMs = time.Now().UnixMilli()
-			resCopy := *cur
+			if cur.Status.IsTerminal() {
+				switch cur.Status {
+				case model.StatusExpired:
+					o.subtasksExpiredTotal.Add(1)
+				case model.StatusOverloaded:
+					o.subtasksOverloadTotal.Add(1)
+				default:
+					o.subtasksCompletedTotal.Add(1)
+				}
+			}
+			resCopy := cloneNodeTaskResult(cur)
 			outEv = &model.TaskEvent{
 				EventType:    "result",
 				TaskID:       ev.TaskID,
@@ -659,8 +695,8 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 				Type:         cur.Type,
 				Status:       cur.Status,
 				ResolvedIP:   cur.ResolvedIP,
-				ResolvedDN11: cur.ResolvedDN11,
-				Result:       &resCopy,
+				ResolvedDN11: cloneDN11Match(cur.ResolvedDN11),
+				Result:       resCopy,
 			}
 		}
 	}
@@ -675,6 +711,7 @@ func (o *Orchestrator) applyEvent(rec *taskRecord, ev *model.TaskEvent) bool {
 func recomputeCounters(snap *model.TaskSnapshot) {
 	completed := 0
 	overloaded := 0
+	anyCancelled := false
 	for _, r := range snap.Results {
 		if r.Status.IsTerminal() {
 			completed++
@@ -682,18 +719,99 @@ func recomputeCounters(snap *model.TaskSnapshot) {
 		if r.Status == model.StatusOverloaded {
 			overloaded++
 		}
+		if r.Status == model.StatusCancelled {
+			anyCancelled = true
+		}
 	}
 	snap.CompletedNodes = completed
 	snap.OverloadedNodes = overloaded
+	if completed >= snap.TotalNodes && !anyCancelled {
+		snap.Cancelled = false
+	}
+}
+
+func cloneDN11Match(in *model.DN11Match) *model.DN11Match {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
+func cloneTracerouteHop(h model.TracerouteHop) model.TracerouteHop {
+	if h.RTTsMs != nil {
+		h.RTTsMs = slices.Clone(h.RTTsMs)
+	}
+	h.DN11 = cloneDN11Match(h.DN11)
+	return h
+}
+
+func cloneNodeTaskResult(src *model.NodeTaskResult) *model.NodeTaskResult {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.ResolvedDN11 = cloneDN11Match(src.ResolvedDN11)
+	if src.Ping != nil {
+		p := *src.Ping
+		if src.Ping.Packets != nil {
+			p.Packets = slices.Clone(src.Ping.Packets)
+		}
+		cp.Ping = &p
+	}
+	if src.Tcping != nil {
+		tc := *src.Tcping
+		if src.Tcping.RTTsMs != nil {
+			tc.RTTsMs = slices.Clone(src.Tcping.RTTsMs)
+		}
+		cp.Tcping = &tc
+	}
+	if src.HTTP != nil {
+		h := *src.HTTP
+		if src.HTTP.Timing != nil {
+			tm := *src.HTTP.Timing
+			h.Timing = &tm
+		}
+		cp.HTTP = &h
+	}
+	if src.Traceroute != nil {
+		tr := *src.Traceroute
+		if src.Traceroute.Hops != nil {
+			tr.Hops = make([]model.TracerouteHop, len(src.Traceroute.Hops))
+			for i, hop := range src.Traceroute.Hops {
+				tr.Hops[i] = cloneTracerouteHop(hop)
+			}
+		}
+		cp.Traceroute = &tr
+	}
+	if src.DNS != nil {
+		d := *src.DNS
+		if src.DNS.Records != nil {
+			d.Records = slices.Clone(src.DNS.Records)
+		}
+		cp.DNS = &d
+	}
+	return &cp
 }
 
 func cloneSnapshotLocked(rec *taskRecord) *model.TaskSnapshot {
 	src := rec.snapshot
 	cp := *src
+	if src.Params.Tcping != nil {
+		tc := *src.Params.Tcping
+		cp.Params.Tcping = &tc
+	}
+	if src.Params.HTTP != nil {
+		h := *src.Params.HTTP
+		cp.Params.HTTP = &h
+	}
+	if src.Params.DNS != nil {
+		d := *src.Params.DNS
+		cp.Params.DNS = &d
+	}
 	cp.Results = make(map[uuid.UUID]*model.NodeTaskResult, len(src.Results))
 	for k, v := range src.Results {
-		vCopy := *v
-		cp.Results[k] = &vCopy
+		cp.Results[k] = cloneNodeTaskResult(v)
 	}
 	return &cp
 }
@@ -753,7 +871,7 @@ func (o *Orchestrator) SubscribeTask(_ context.Context, taskID string) (*model.T
 }
 
 // CancelTask attempts to cancel unfinished subtasks across online nodes.
-func (o *Orchestrator) CancelTask(ctx context.Context, taskID string) (*model.TaskSnapshot, error) {
+func (o *Orchestrator) CancelTask(_ context.Context, taskID string) (*model.TaskSnapshot, error) {
 	o.mu.RLock()
 	rec, ok := o.tasks[taskID]
 	o.mu.RUnlock()
@@ -762,19 +880,28 @@ func (o *Orchestrator) CancelTask(ctx context.Context, taskID string) (*model.Ta
 	}
 
 	rec.mu.Lock()
-	rec.snapshot.Cancelled = true
 	var pending []*model.NodeTaskResult
-	for _, res := range rec.snapshot.Results {
-		if !res.Status.IsTerminal() {
-			resCopy := *res
-			pending = append(pending, &resCopy)
+	if !rec.done {
+		for _, res := range rec.snapshot.Results {
+			if !res.Status.IsTerminal() {
+				pending = append(pending, cloneNodeTaskResult(res))
+			}
 		}
 	}
+	if rec.done || len(pending) == 0 {
+		snap := cloneSnapshotLocked(rec)
+		rec.mu.Unlock()
+		return snap, nil
+	}
+	rec.snapshot.Cancelled = true
 	rec.mu.Unlock()
+
+	pubCtx, cancelPub := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelPub()
 
 	for _, res := range pending {
 		_ = o.hub.CancelTask(res.NodeID, taskID, res.SubtaskID, "cancelled by user")
-		_ = o.broker.PublishResult(ctx, &model.TaskEvent{
+		_ = o.broker.PublishResult(pubCtx, &model.TaskEvent{
 			EventType: "result",
 			TaskID:    taskID,
 			SubtaskID: res.SubtaskID,

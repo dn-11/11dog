@@ -22,39 +22,57 @@ func randomID16() int {
 	return int(binary.BigEndian.Uint16(b[:]))
 }
 
-func openICMPConn() (conn *icmp.PacketConn, unprivileged bool, err error) {
+type icmpPacketConn interface {
+	WriteTo(b []byte, dst net.Addr) (int, error)
+	SetReadDeadline(t time.Time) error
+	ReadPacket(buf []byte) (n int, ttl int, peer net.Addr, err error)
+	Close() error
+}
+
+type realICMPConn struct {
+	*icmp.PacketConn
+}
+
+func (c realICMPConn) ReadPacket(buf []byte) (int, int, net.Addr, error) {
+	if pconn := c.IPv4PacketConn(); pconn != nil {
+		n, cm, peer, err := pconn.ReadFrom(buf)
+		ttl := 0
+		if cm != nil {
+			ttl = cm.TTL
+		}
+		return n, ttl, peer, err
+	}
+	n, peer, err := c.ReadFrom(buf)
+	return n, 0, peer, err
+}
+
+var openICMPConnFn = openICMPConn
+
+func openICMPConn() (conn icmpPacketConn, unprivileged bool, err error) {
 	if c, e := icmp.ListenPacket("ip4:icmp", "0.0.0.0"); e == nil {
 		_ = c.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true)
-		return c, false, nil
+		return realICMPConn{c}, false, nil
 	} else if cu, eu := icmp.ListenPacket("udp4", "0.0.0.0"); eu == nil {
 		_ = cu.IPv4PacketConn().SetControlMessage(ipv4.FlagTTL, true)
-		return cu, true, nil
+		return realICMPConn{cu}, true, nil
 	} else {
 		return nil, false, fmt.Errorf("icmp listen failed (raw: %v; udp4: %v)", e, eu)
 	}
 }
 
-func runPing(ctx context.Context, target string, p model.PingParams, onProgress ProgressFunc) (string, *model.PingResult, model.TaskStatus, error) {
+func runPing(ctx context.Context, target string, onProgress ProgressFunc) (string, *model.PingResult, model.TaskStatus, error) {
 	addr, err := resolveHost(ctx, target)
 	if err != nil {
 		return "", nil, model.StatusError, err
 	}
 	resolvedIP := addr.String()
 
-	count := int(p.Count)
-	if count <= 0 {
-		count = 4
-	}
-	interval := time.Duration(p.IntervalMs) * time.Millisecond
-	if interval <= 0 {
-		interval = 300 * time.Millisecond
-	}
-	pktSize := int(p.PacketSize)
-	if pktSize < 16 {
+	const (
+		count   = 1
 		pktSize = 56
-	}
+	)
 
-	conn, unprivileged, err := openICMPConn()
+	conn, unprivileged, err := openICMPConnFn()
 	if err != nil {
 		return resolvedIP, nil, model.StatusError, err
 	}
@@ -126,20 +144,8 @@ func runPing(ctx context.Context, target string, p model.PingParams, onProgress 
 
 		pkt := model.PingPacket{Seq: uint32(seq), Timeout: true}
 		for {
-			var n int
-			var ttl int
-			var peer net.Addr
-			if conn.IPv4PacketConn() != nil {
-				var cm *ipv4.ControlMessage
-				n, cm, peer, err = conn.IPv4PacketConn().ReadFrom(buf)
-				if cm != nil {
-					ttl = cm.TTL
-				}
-			} else {
-				n, peer, err = conn.ReadFrom(buf)
-			}
-
-			if err != nil {
+			n, ttl, peer, rerr := conn.ReadPacket(buf)
+			if rerr != nil {
 				break
 			}
 
@@ -177,13 +183,6 @@ func runPing(ctx context.Context, target string, p model.PingParams, onProgress 
 		if onProgress != nil {
 			pktCopy := pkt
 			onProgress(&model.ProgressPayload{PingPacket: &pktCopy})
-		}
-
-		if seq < count {
-			select {
-			case <-ctx.Done():
-			case <-time.After(interval):
-			}
 		}
 	}
 

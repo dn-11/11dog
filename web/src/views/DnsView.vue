@@ -13,6 +13,7 @@ const { snapshot, resultsList, running, setError, clearError, startSingle } = us
 
 const target = ref('')
 const recordType = ref('A')
+const dnsServer = ref('')
 const selectedNodeIDs = ref<string[]>([])
 const ipFilter = ref('')
 const initializedSelection = ref(false)
@@ -30,6 +31,7 @@ watch(
 
 function handleStart() {
   const err = validateProbeTarget('dns', target.value, {
+    dnsServer: dnsServer.value,
     selectedNodeCount: selectedNodeIDs.value.length,
     onlineNodeCount: onlineNodes.value.length
   })
@@ -39,13 +41,16 @@ function handleStart() {
   }
   clearError()
   ipFilter.value = ''
+  const trimmedDnsServer = dnsServer.value.trim()
   void startSingle({
     type: 'dns',
     target: target.value.trim(),
     node_ids: selectedNodeIDs.value.length > 0 ? selectedNodeIDs.value : undefined,
+    mode: 'single',
     params: {
       dns: {
-        record_type: recordType.value
+        record_type: recordType.value,
+        ...(trimmedDnsServer ? { dns_server: trimmedDnsServer } : {})
       }
     }
   })
@@ -63,7 +68,7 @@ function handleStart() {
               v-model="target"
               type="text"
               class="target-input"
-              placeholder="请输入待解析域名，如 example.dn11"
+              placeholder="example.dn11"
             />
           </div>
 
@@ -78,6 +83,19 @@ function handleStart() {
               <option value="PTR">PTR</option>
               <option value="SOA">SOA</option>
             </select>
+          </div>
+
+          <div class="inline-field">
+            <label for="dns-server-input">DNS 服务器</label>
+            <input
+              id="dns-server-input"
+              v-model="dnsServer"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              placeholder="默认 172.16.255.53"
+              style="width: 155px"
+            />
           </div>
 
           <button type="submit" class="btn btn-primary" :disabled="!target.trim() || running">

@@ -597,17 +597,6 @@ func (h *Hub) ListNodes() []model.NodeInfo {
 	return nodes
 }
 
-// OnlineCount returns the count of currently online nodes based on NATS KV heartbeats.
-func (h *Hub) OnlineCount() int {
-	count := 0
-	for _, n := range h.ListNodes() {
-		if n.Status == "online" {
-			count++
-		}
-	}
-	return count
-}
-
 // EnsureNodeCredsBackfilled ensures any existing DB node without .creds gets one issued.
 func (h *Hub) EnsureNodeCredsBackfilled(ctx context.Context) error {
 	if h.authMgr == nil {

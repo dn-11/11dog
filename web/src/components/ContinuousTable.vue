@@ -128,13 +128,6 @@ function barTitle(pt: ContinuousTickPoint | null): string {
   return `#${pt.round} (${t}) ${formatMs(pt.ms)}`
 }
 
-function httpCodeClass(code: number): string {
-  if (code >= 200 && code < 300) return 'badge-green'
-  if (code >= 300 && code < 400) return 'badge-blue'
-  if (code >= 400 && code < 500) return 'badge-amber'
-  return 'badge-red'
-}
-
 function openNodeErrorModal(row: ContinuousNodeStats) {
   const err = formatProbeError(row.last_error, row.last_status)
   showErrorModal({
@@ -241,13 +234,6 @@ function openNodeErrorModal(row: ContinuousNodeStats) {
                   :title="formatProbeError(row.last_error, row.last_status).detail || formatProbeError(row.last_error, row.last_status).summary"
                 >
                   {{ statusLabel(row.last_status) }}
-                </span>
-                <span
-                  v-if="session.probeType === 'http' && row.last_http_code"
-                  class="badge mono"
-                  :class="httpCodeClass(row.last_http_code)"
-                >
-                  {{ row.last_http_code }}
                 </span>
               </div>
               <div

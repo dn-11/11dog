@@ -12,8 +12,6 @@ const { nodes, onlineNodes } = useNodes()
 const { snapshot, resultsList, running, setError, clearError, startSingle, stopAll } = useProbeTask()
 
 const target = ref('')
-const maxHops = ref(30)
-const queriesPerHop = ref(3)
 const selectedNodeIDs = ref<string[]>([])
 const ipFilter = ref('')
 const initializedSelection = ref(false)
@@ -45,13 +43,7 @@ function handleStart() {
     type: 'traceroute',
     target: target.value.trim(),
     node_ids: selectedNodeIDs.value.length > 0 ? selectedNodeIDs.value : undefined,
-    timeout_ms: 40000,
-    params: {
-      traceroute: {
-        max_hops: maxHops.value,
-        queries_per_hop: queriesPerHop.value
-      }
-    }
+    mode: 'single'
   })
 }
 </script>
@@ -67,13 +59,8 @@ function handleStart() {
               v-model="target"
               type="text"
               class="target-input"
-              placeholder="请输入目标域名或 DN11 IP，如 172.16.20.1"
+              placeholder="172.16.20.1"
             />
-          </div>
-
-          <div class="inline-field">
-            <label>最大跳数</label>
-            <input v-model.number="maxHops" type="number" min="1" max="64" style="width: 52px" />
           </div>
 
           <button v-if="!running" type="submit" class="btn btn-primary" :disabled="!target.trim()">

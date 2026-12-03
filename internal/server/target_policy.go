@@ -169,6 +169,34 @@ func (m *TargetPolicyManager) Update(ctx context.Context, p model.TargetPolicy) 
 	return m.Get(), nil
 }
 
+// CheckIP evaluates a parsed IP address against the in-memory cached policy.
+func (m *TargetPolicyManager) CheckIP(addr netip.Addr, subject string) error {
+	m.mu.RLock()
+	c := m.compiled
+	m.mu.RUnlock()
+
+	return checkIPCompiled(c, addr, subject)
+}
+
+func checkIPCompiled(c compiledTargetPolicy, addr netip.Addr, subject string) error {
+	if !c.enabled {
+		return nil
+	}
+	addr = addr.Unmap()
+	if subject == "" {
+		subject = "目标 IP"
+	}
+	if matched, rule := c.deny.matchIP(addr); matched {
+		return fmt.Errorf("%w: %s %s 命中全局禁止规则 %s", ErrInvalidRequest, subject, addr, rule)
+	}
+	if c.allow.hasAny() {
+		if matched, _ := c.allow.matchIP(addr); !matched {
+			return fmt.Errorf("%w: %s %s 不在全局允许的测试范围内", ErrInvalidRequest, subject, addr)
+		}
+	}
+	return nil
+}
+
 // CheckTarget evaluates a probe target (IP, hostname, or URL) against the in-memory cached policy.
 func (m *TargetPolicyManager) CheckTarget(rawTarget string) error {
 	m.mu.RLock()
@@ -184,20 +212,15 @@ func (m *TargetPolicyManager) CheckTarget(rawTarget string) error {
 		return fmt.Errorf("%w: unable to extract host from target %q", ErrInvalidRequest, rawTarget)
 	}
 
-	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap()
-		if matched, rule := c.deny.matchIP(addr); matched {
-			return fmt.Errorf("%w: 目标 IP %s 命中全局禁止规则 %s", ErrInvalidRequest, addr, rule)
-		}
-		if c.allow.hasAny() {
-			if matched, _ := c.allow.matchIP(addr); !matched {
-				return fmt.Errorf("%w: 目标 IP %s 不在全局允许的测试范围内", ErrInvalidRequest, addr)
-			}
-		}
-		return nil
+	trimmedHost := strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(trimmedHost); err == nil {
+		return checkIPCompiled(c, addr, "目标 IP")
+	}
+	if isNonCanonicalIPv4Literal(trimmedHost) {
+		return fmt.Errorf("%w: 不支持的非标准 IPv4 地址格式 %q", ErrInvalidRequest, trimmedHost)
 	}
 
-	domain := strings.TrimSuffix(strings.ToLower(host), ".")
+	domain := strings.ToLower(trimmedHost)
 	if matched, rule := c.deny.matchDomain(domain); matched {
 		return fmt.Errorf("%w: 目标域名 %s 命中全局禁止规则 %s", ErrInvalidRequest, domain, rule)
 	}
@@ -215,21 +238,66 @@ func extractTargetHost(raw string) string {
 		return ""
 	}
 	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
-			return strings.Trim(u.Hostname(), "[]")
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" {
+			return ""
 		}
+		return strings.Trim(u.Hostname(), "[]")
 	}
 	trimmed := strings.Trim(s, "[]")
 	if _, err := netip.ParseAddr(trimmed); err == nil {
 		return trimmed
 	}
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
 	if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
 		return strings.Trim(host, "[]")
 	}
-	if idx := strings.Index(s, "/"); idx > 0 {
-		s = s[:idx]
-	}
 	return strings.Trim(s, "[]")
+}
+
+func isNonCanonicalIPv4Literal(host string) bool {
+	if host == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isNumericIPLabel(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericIPLabel(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+		if len(p) == 2 {
+			return false
+		}
+		for i := 2; i < len(p); i++ {
+			c := p[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (rs *compiledTargetRuleSet) hasAny() bool {

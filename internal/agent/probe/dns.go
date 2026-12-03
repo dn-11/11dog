@@ -13,10 +13,38 @@ import (
 	"github.com/miekg/dns"
 )
 
+const defaultDNSServerIP = "172.16.255.53"
+
+var dnsPort = "53"
+
+func resolveDNSServer(override string) (string, error) {
+	if override == "" {
+		return net.JoinHostPort(defaultDNSServerIP, dnsPort), nil
+	}
+	addr, err := netip.ParseAddr(override)
+	if err != nil || !addr.Is4() {
+		return "", fmt.Errorf("invalid dns_server %q: must be a valid IPv4 address", override)
+	}
+	return net.JoinHostPort(addr.String(), dnsPort), nil
+}
+
 func runDNS(ctx context.Context, target string, p model.DNSParams) (*model.DNSResult, model.TaskStatus, error) {
+	server, err := resolveDNSServer(p.DNSServer)
+	if err != nil {
+		return nil, model.StatusError, err
+	}
+	return runDNSWithServer(ctx, target, p, server)
+}
+
+func runDNSWithServer(ctx context.Context, target string, p model.DNSParams, server string) (*model.DNSResult, model.TaskStatus, error) {
 	qtypeStr := strings.ToUpper(strings.TrimSpace(p.RecordType))
 	if qtypeStr == "" {
 		qtypeStr = "A"
+	}
+	switch qtypeStr {
+	case "A", "CNAME", "MX", "TXT", "NS", "PTR", "SOA":
+	default:
+		return nil, model.StatusError, fmt.Errorf("unsupported dns record type %q", qtypeStr)
 	}
 	qtype, ok := dns.StringToType[qtypeStr]
 	if !ok {
@@ -33,7 +61,6 @@ func runDNS(ctx context.Context, target string, p model.DNSParams) (*model.DNSRe
 	}
 	qname = dns.Fqdn(qname)
 
-	server := resolveDNSServer(p.DNSServer)
 	msg := new(dns.Msg)
 	msg.SetQuestion(qname, qtype)
 	msg.RecursionDesired = true
@@ -79,17 +106,6 @@ func runDNS(ctx context.Context, target string, p model.DNSParams) (*model.DNSRe
 		Rcode:       dns.RcodeToString[resp.Rcode],
 		Records:     records,
 	}, model.StatusCompleted, nil
-}
-
-func resolveDNSServer(override string) string {
-	s := strings.TrimSpace(override)
-	if s != "" {
-		if _, _, err := net.SplitHostPort(s); err != nil {
-			return net.JoinHostPort(strings.Trim(s, "[]"), "53")
-		}
-		return s
-	}
-	return "172.16.255.53:53"
 }
 
 func extractRRValue(rr dns.RR) string {

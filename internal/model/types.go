@@ -205,52 +205,33 @@ type ReconnectCommand struct {
 
 // CreateTaskRequest is the HTTP payload to dispatch a network diagnostic task.
 type CreateTaskRequest struct {
-	Type      ProbeType   `json:"type"`
-	Target    string      `json:"target"`
-	NodeIDs   []uuid.UUID `json:"node_ids,omitempty"`
-	Regions   []string    `json:"regions,omitempty"`
-	Groups    []string    `json:"groups,omitempty"`
-	TimeoutMs uint32      `json:"timeout_ms,omitempty"`
-	Params    ProbeParams `json:"params,omitempty"`
+	Type    ProbeType   `json:"type"`
+	Target  string      `json:"target"`
+	NodeIDs []uuid.UUID `json:"node_ids,omitempty"`
+	Regions []string    `json:"regions,omitempty"`
+	Groups  []string    `json:"groups,omitempty"`
+	Mode    string      `json:"mode,omitempty"`
+	Params  ProbeParams `json:"params,omitempty"`
 }
 
 // ProbeParams holds probe-specific execution options.
 type ProbeParams struct {
-	Ping       *PingParams       `json:"ping,omitempty"`
-	Tcping     *TcpingParams     `json:"tcping,omitempty"`
-	HTTP       *HTTPParams       `json:"http,omitempty"`
-	Traceroute *TracerouteParams `json:"traceroute,omitempty"`
-	DNS        *DNSParams        `json:"dns,omitempty"`
-}
-
-type PingParams struct {
-	Count      uint32 `json:"count,omitempty"`
-	IntervalMs uint32 `json:"interval_ms,omitempty"`
-	PacketSize uint32 `json:"packet_size,omitempty"`
+	Tcping *TcpingParams `json:"tcping,omitempty"`
+	HTTP   *HTTPParams   `json:"http,omitempty"`
+	DNS    *DNSParams    `json:"dns,omitempty"`
 }
 
 type TcpingParams struct {
-	Port       uint32 `json:"port"`
-	Count      uint32 `json:"count,omitempty"`
-	IntervalMs uint32 `json:"interval_ms,omitempty"`
+	Port uint32 `json:"port"`
 }
 
 type HTTPParams struct {
-	Method             string            `json:"method,omitempty"`
-	HostHeader         string            `json:"host_header,omitempty"`
-	Headers            map[string]string `json:"headers,omitempty"`
-	FollowRedirects    bool              `json:"follow_redirects,omitempty"`
-	InsecureSkipVerify bool              `json:"insecure_skip_verify,omitempty"`
-}
-
-type TracerouteParams struct {
-	MaxHops       uint32 `json:"max_hops,omitempty"`
-	QueriesPerHop uint32 `json:"queries_per_hop,omitempty"`
+	Method string `json:"method,omitempty"`
 }
 
 type DNSParams struct {
 	RecordType string `json:"record_type,omitempty"` // A, CNAME, MX, TXT, NS, PTR, SOA
-	DNSServer  string `json:"dns_server,omitempty"`
+	DNSServer  string `json:"dns_server,omitempty"`  // Optional IPv4 DNS server address
 }
 
 type PingPacket struct {

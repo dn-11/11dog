@@ -30,13 +30,6 @@ const {
 } = useProbeTask()
 
 const target = ref('')
-const count = ref(4)
-const intervalMs = ref(300)
-const packetSize = ref(56)
-const timeoutMs = ref(15000)
-const continuousSec = ref(2)
-const continuousMaxRounds = ref(0)
-const showAdvanced = ref(false)
 const selectedNodeIDs = ref<string[]>([])
 const checkedChartIDs = ref<string[]>([])
 const chartSelectionSeeded = ref(false)
@@ -64,19 +57,12 @@ watch(
   }
 )
 
-function buildReq() {
+function buildReq(taskMode: 'single' | 'continuous' = 'single') {
   return {
     type: 'ping' as const,
     target: target.value.trim(),
     node_ids: selectedNodeIDs.value.length > 0 ? selectedNodeIDs.value : undefined,
-    timeout_ms: timeoutMs.value,
-    params: {
-      ping: {
-        count: count.value,
-        interval_ms: intervalMs.value,
-        packet_size: packetSize.value
-      }
-    }
+    mode: taskMode
   }
 }
 
@@ -96,7 +82,7 @@ function validateBeforeSubmit(): boolean {
 function handleSingle() {
   if (!validateBeforeSubmit()) return
   ipFilter.value = ''
-  void startSingle(buildReq())
+  void startSingle(buildReq('single'))
 }
 
 function handleContinuous() {
@@ -104,10 +90,7 @@ function handleContinuous() {
   ipFilter.value = ''
   chartSelectionSeeded.value = false
   checkedChartIDs.value = []
-  void startContinuous(buildReq(), {
-    intervalSec: continuousSec.value,
-    maxRounds: continuousMaxRounds.value
-  })
+  void startContinuous(buildReq('continuous'))
 }
 </script>
 
@@ -122,7 +105,7 @@ function handleContinuous() {
               v-model="target"
               type="text"
               class="target-input"
-              placeholder="请输入 DN11 域名或 IPv4 地址，如 172.16.0.1 或 node.dn11"
+              placeholder="172.16.0.1"
             />
           </div>
 
@@ -134,7 +117,7 @@ function handleContinuous() {
             v-if="!continuous"
             type="button"
             class="btn btn-success"
-            :disabled="!target.trim()"
+            :disabled="!target.trim() || (running && !continuous)"
             @click="handleContinuous"
           >
             持续测试
@@ -142,45 +125,7 @@ function handleContinuous() {
           <button v-else type="button" class="btn btn-danger" @click="stopAll">
             停止测试
           </button>
-
-          <div class="inline-field" title="持续测试发包频率">
-            <label>频率</label>
-            <select v-model.number="continuousSec" :disabled="continuous">
-              <option :value="1">1秒/次</option>
-              <option :value="2">2秒/次</option>
-              <option :value="3">3秒/次</option>
-              <option :value="5">5秒/次</option>
-            </select>
-          </div>
-
-          <button type="button" class="btn btn-outline" @click="showAdvanced = !showAdvanced">
-            {{ showAdvanced ? '收起参数' : '高级参数' }}
-          </button>
         </form>
-
-        <div v-if="showAdvanced" class="advanced-row">
-          <label class="form-control">
-            单次发包数:
-            <input v-model.number="count" type="number" min="1" max="20" style="width: 68px" />
-          </label>
-          <label class="form-control">
-            包间隔(ms):
-            <input v-model.number="intervalMs" type="number" min="100" max="5000" style="width: 78px" />
-          </label>
-          <label class="form-control">
-            包大小(B):
-            <input v-model.number="packetSize" type="number" min="16" max="1400" style="width: 78px" />
-          </label>
-          <label class="form-control">
-            持续总轮数:
-            <select v-model.number="continuousMaxRounds" :disabled="continuous">
-              <option :value="0">持续不停</option>
-              <option :value="50">50 次</option>
-              <option :value="100">100 次</option>
-              <option :value="300">300 次</option>
-            </select>
-          </label>
-        </div>
 
         <NodeFilterBar v-model:selected-ids="selectedNodeIDs" :nodes="nodes" />
       </div>

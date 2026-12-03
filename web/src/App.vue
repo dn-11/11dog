@@ -2,11 +2,9 @@
 import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import ErrorModal from '@/components/ErrorModal.vue'
-import { useNodes } from '@/composables/useNodes'
 
 const route = useRoute()
 const isAdminRoute = computed(() => route.path.startsWith('/admin'))
-const { meta, onlineNodes } = useNodes()
 </script>
 
 <template>
@@ -16,8 +14,6 @@ const { meta, onlineNodes } = useNodes()
         <div class="nav-left">
           <RouterLink to="/" class="brand">
             <span class="brand-logo">11DOG</span>
-            <span>{{ meta?.network_name || 'DN11' }} 测速</span>
-            <span class="brand-dn11">DN11</span>
           </RouterLink>
 
           <nav v-if="!isAdminRoute" class="nav-tabs">
@@ -32,13 +28,6 @@ const { meta, onlineNodes } = useNodes()
             <span class="nav-tab router-link-active">运维管理后台</span>
             <RouterLink to="/" class="nav-tab">返回测速前台</RouterLink>
           </nav>
-        </div>
-
-        <div v-if="!isAdminRoute" class="nav-right">
-          <span class="nav-pill">
-            <span class="dot-online"></span>
-            <span class="mono">在线监测点 {{ onlineNodes.length }}</span>
-          </span>
         </div>
       </div>
     </header>

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -382,9 +384,7 @@ func TestE2ETcpingAndHTTPViaNativeNATSAndSSE(t *testing.T) {
 		Target: "127.0.0.1",
 		Params: model.ProbeParams{
 			Tcping: &model.TcpingParams{
-				Port:       uint32(portNum),
-				Count:      2,
-				IntervalMs: 100,
+				Port: uint32(portNum),
 			},
 		},
 	})
@@ -397,8 +397,8 @@ func TestE2ETcpingAndHTTPViaNativeNATSAndSSE(t *testing.T) {
 		if res == nil || res.Status != model.StatusCompleted || res.Tcping == nil {
 			t.Fatalf("unexpected tcping result for %s: %+v", nodeID, res)
 		}
-		if res.Tcping.State != "open" || res.Tcping.Connected != 2 {
-			t.Fatalf("node %s tcping = %+v, want open with 2 connected", nodeID, res.Tcping)
+		if res.Tcping.State != "open" || res.Tcping.Sent != 1 || res.Tcping.Connected != 1 || len(res.Tcping.RTTsMs) != 1 || res.Tcping.LossPercent != 0 {
+			t.Fatalf("node %s tcping = %+v, want open with 1 sent/connected", nodeID, res.Tcping)
 		}
 	}
 
@@ -433,16 +433,33 @@ func TestPublicAPISanitizationAndAdminAuthAndNATSConfig(t *testing.T) {
 	registerDBNodeAndStartAgent(t, stack, "检查节点", "华东", "DN11-IX", 4211110505, 8)
 	waitForOnlineNodes(t, stack.httpSrv.URL, 1)
 
+	readyResp, err := http.Get(stack.httpSrv.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyRaw, _ := io.ReadAll(readyResp.Body)
+	_ = readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusOK || strings.Contains(string(readyRaw), "online_nodes") {
+		t.Fatalf("unexpected /readyz status=%d body=%s", readyResp.StatusCode, readyRaw)
+	}
+
 	metaResp, err := http.Get(stack.httpSrv.URL + "/api/v1/meta")
 	if err != nil {
 		t.Fatal(err)
 	}
 	metaRaw, _ := io.ReadAll(metaResp.Body)
 	_ = metaResp.Body.Close()
-	for _, forbidden := range []string{"nats_url", "max_queue_per_node", "version", "db_driver"} {
+	for _, forbidden := range []string{"nats_url", "max_queue_per_node", "version", "db_driver", "online_nodes"} {
 		if strings.Contains(string(metaRaw), forbidden) {
-			t.Fatalf("public /api/v1/meta leaked internal field %q: %s", forbidden, metaRaw)
+			t.Fatalf("public /api/v1/meta leaked/contained forbidden field %q: %s", forbidden, metaRaw)
 		}
+	}
+	var metaObj map[string]any
+	if err := json.Unmarshal(metaRaw, &metaObj); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := metaObj["continuous_interval_sec"].(float64); !ok || v != 1 {
+		t.Fatalf("expected continuous_interval_sec=1 in /api/v1/meta, got %s", metaRaw)
 	}
 
 	nodesResp, err := http.Get(stack.httpSrv.URL + "/api/v1/nodes")
@@ -451,9 +468,9 @@ func TestPublicAPISanitizationAndAdminAuthAndNATSConfig(t *testing.T) {
 	}
 	nodesRaw, _ := io.ReadAll(nodesResp.Body)
 	_ = nodesResp.Body.Close()
-	for _, forbidden := range []string{"queue_depth", "max_concurrency", "active_tasks", "version", "last_seen_unix_ms", "token", "creds"} {
+	for _, forbidden := range []string{"queue_depth", "max_concurrency", "active_tasks", "version", "last_seen_unix_ms", "token", "creds", "online_nodes", `"total"`} {
 		if strings.Contains(string(nodesRaw), forbidden) {
-			t.Fatalf("public /api/v1/nodes leaked internal field %q: %s", forbidden, nodesRaw)
+			t.Fatalf("public /api/v1/nodes leaked/contained forbidden field %q: %s", forbidden, nodesRaw)
 		}
 	}
 
@@ -559,7 +576,7 @@ func TestAdminTargetPolicyEnforcement(t *testing.T) {
 		t.Fatalf("PUT target-policy status=%d, want 200", putResp.StatusCode)
 	}
 
-	for _, badTarget := range []string{"1.1.1.1", "blocked.allowed.dn11", "evil.example.com"} {
+	for _, badTarget := range []string{"1.1.1.1", "blocked.allowed.dn11", "evil.example.com", "0177.0.0.1", "127.1", "2130706433", "0x7f000001"} {
 		raw, _ := json.Marshal(model.CreateTaskRequest{
 			Type:   model.ProbePing,
 			Target: badTarget,
@@ -574,6 +591,69 @@ func TestAdminTargetPolicyEnforcement(t *testing.T) {
 		}
 	}
 
+	// Uppercase HTTP/HTTPS scheme must normalize to lowercase and obey TargetPolicy (allow 127.0.0.0/8, reject ftp://).
+	snapUpperHTTP := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeHTTP,
+		Target: "HTTP://127.0.0.1:8080/ok",
+	})
+	if snapUpperHTTP.Target != "http://127.0.0.1:8080/ok" {
+		t.Fatalf("expected normalized target http://127.0.0.1:8080/ok, got %q", snapUpperHTTP.Target)
+	}
+	snapUpperHTTPS := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeHTTP,
+		Target: "HTTPS://127.0.0.1:8443/Path",
+	})
+	if snapUpperHTTPS.Target != "https://127.0.0.1:8443/Path" {
+		t.Fatalf("expected normalized target https://127.0.0.1:8443/Path, got %q", snapUpperHTTPS.Target)
+	}
+	// Trailing-dot IP inside allowed 127.0.0.0/8 passes, and ftp:// is rejected.
+	_ = createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeHTTP,
+		Target: "http://127.0.0.1.:80/ok",
+	})
+
+	// When 127.0.0.0/8 is in deny_rules, uppercase HTTP://127.0.0.1, trailing-dot 127.0.0.1., and ftp:// must all return 400.
+	denyLoopback := `{"enabled":true,"allow_rules":[],"deny_rules":["127.0.0.0/8"]}`
+	denyReq, _ := http.NewRequest(http.MethodPut, stack.httpSrv.URL+"/api/v1/admin/target-policy", strings.NewReader(denyLoopback))
+	denyReq.Header.Set("X-Admin-Token", "test-admin-secret")
+	denyReq.Header.Set("Content-Type", "application/json")
+	denyResp, err := http.DefaultClient.Do(denyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = denyResp.Body.Close()
+	if denyResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT denyLoopback status=%d, want 200", denyResp.StatusCode)
+	}
+	for _, tc := range []model.CreateTaskRequest{
+		{Type: model.ProbeHTTP, Target: "HTTP://127.0.0.1:80/ok"},
+		{Type: model.ProbeHTTP, Target: "HTTPS://127.0.0.1:443/ok"},
+		{Type: model.ProbeHTTP, Target: "http://127.0.0.1.:80/ok"},
+		{Type: model.ProbeHTTP, Target: "ftp://127.0.0.1/ok"},
+		{Type: model.ProbeTcping, Target: "127.0.0.1.", Params: model.ProbeParams{Tcping: &model.TcpingParams{Port: 80}}},
+		{Type: model.ProbePing, Target: "127.0.0.1."},
+	} {
+		raw, _ := json.Marshal(tc)
+		resp, err := http.Post(stack.httpSrv.URL+"/api/v1/tasks", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 under deny_rules 127.0.0.0/8 for %+v, got %d", tc, resp.StatusCode)
+		}
+	}
+
+	// Restore allow_rules for remaining assertions in this test.
+	restoreReq, _ := http.NewRequest(http.MethodPut, stack.httpSrv.URL+"/api/v1/admin/target-policy", strings.NewReader(policyPayload))
+	restoreReq.Header.Set("X-Admin-Token", "test-admin-secret")
+	restoreReq.Header.Set("Content-Type", "application/json")
+	restoreResp, err := http.DefaultClient.Do(restoreReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = restoreResp.Body.Close()
+
 	rawOK, _ := json.Marshal(model.CreateTaskRequest{
 		Type:   model.ProbeDNS,
 		Target: "ok.allowed.dn11",
@@ -582,9 +662,108 @@ func TestAdminTargetPolicyEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var snapDefaultDNS model.TaskSnapshot
+	_ = json.NewDecoder(respOK.Body).Decode(&snapDefaultDNS)
 	_ = respOK.Body.Close()
 	if respOK.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 for allowed wildcard target, got %d", respOK.StatusCode)
+		t.Fatalf("expected 201 for allowed wildcard target with omitted dns_server, got %d", respOK.StatusCode)
+	}
+	if snapDefaultDNS.Params.DNS == nil || snapDefaultDNS.Params.DNS.DNSServer != "172.16.255.53" {
+		t.Fatalf("expected omitted dns_server to normalize to 172.16.255.53, got %+v", snapDefaultDNS.Params.DNS)
+	}
+
+	// User-supplied dns_server outside allow_rules (including explicit default IP when not allowed) must return 400.
+	for _, disallowedDNS := range []string{"8.8.8.8", "172.16.255.53"} {
+		rawBadDNS, _ := json.Marshal(model.CreateTaskRequest{
+			Type:   model.ProbeDNS,
+			Target: "ok.allowed.dn11",
+			Params: model.ProbeParams{
+				DNS: &model.DNSParams{
+					RecordType: "A",
+					DNSServer:  disallowedDNS,
+				},
+			},
+		})
+		respBadDNS, err := http.Post(stack.httpSrv.URL+"/api/v1/tasks", "application/json", bytes.NewReader(rawBadDNS))
+		if err != nil {
+			t.Fatal(err)
+		}
+		badBody, _ := io.ReadAll(respBadDNS.Body)
+		_ = respBadDNS.Body.Close()
+		if respBadDNS.StatusCode != http.StatusBadRequest || !strings.Contains(string(badBody), "不在全局允许的测试范围内") {
+			t.Fatalf("expected 400 TargetPolicy allowlist rejection for dns_server %q, got status=%d body=%s", disallowedDNS, respBadDNS.StatusCode, badBody)
+		}
+	}
+
+	// User-supplied dns_server inside allow_rules and not denied must return 201.
+	snapAllowedDNS := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeDNS,
+		Target: "ok.allowed.dn11",
+		Params: model.ProbeParams{
+			DNS: &model.DNSParams{
+				RecordType: "A",
+				DNSServer:  "127.0.0.1",
+			},
+		},
+	})
+	if snapAllowedDNS.Params.DNS == nil || snapAllowedDNS.Params.DNS.DNSServer != "127.0.0.1" {
+		t.Fatalf("expected allowed dns_server 127.0.0.1, got %+v", snapAllowedDNS.Params.DNS)
+	}
+
+	// Dynamic PUT /api/v1/admin/target-policy update must immediately enforce new allow/deny rules on dns_server.
+	dynPolicy := `{"enabled":true,"allow_rules":["172.16.0.0/16","*.allowed.dn11"],"deny_rules":["172.16.1.0/24","blocked.allowed.dn11"]}`
+	dynReq, _ := http.NewRequest(http.MethodPut, stack.httpSrv.URL+"/api/v1/admin/target-policy", strings.NewReader(dynPolicy))
+	dynReq.Header.Set("X-Admin-Token", "test-admin-secret")
+	dynReq.Header.Set("Content-Type", "application/json")
+	dynResp, err := http.DefaultClient.Do(dynReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dynResp.Body.Close()
+	if dynResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT dynamic target-policy status=%d, want 200", dynResp.StatusCode)
+	}
+
+	// Previously allowed 127.0.0.1 is now outside allow_rules -> 400.
+	rawOldAllowed, _ := json.Marshal(model.CreateTaskRequest{
+		Type:   model.ProbeDNS,
+		Target: "ok.allowed.dn11",
+		Params: model.ProbeParams{DNS: &model.DNSParams{RecordType: "A", DNSServer: "127.0.0.1"}},
+	})
+	respOldAllowed, err := http.Post(stack.httpSrv.URL+"/api/v1/tasks", "application/json", bytes.NewReader(rawOldAllowed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAllowedBody, _ := io.ReadAll(respOldAllowed.Body)
+	_ = respOldAllowed.Body.Close()
+	if respOldAllowed.StatusCode != http.StatusBadRequest || !strings.Contains(string(oldAllowedBody), "不在全局允许的测试范围内") {
+		t.Fatalf("expected 400 after policy update for dns_server 127.0.0.1, got status=%d body=%s", respOldAllowed.StatusCode, oldAllowedBody)
+	}
+
+	// User-supplied dns_server matching deny_rules inside an allow CIDR -> 400.
+	rawDeniedDNS, _ := json.Marshal(model.CreateTaskRequest{
+		Type:   model.ProbeDNS,
+		Target: "ok.allowed.dn11",
+		Params: model.ProbeParams{DNS: &model.DNSParams{RecordType: "A", DNSServer: "172.16.1.53"}},
+	})
+	respDeniedDNS, err := http.Post(stack.httpSrv.URL+"/api/v1/tasks", "application/json", bytes.NewReader(rawDeniedDNS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedBody, _ := io.ReadAll(respDeniedDNS.Body)
+	_ = respDeniedDNS.Body.Close()
+	if respDeniedDNS.StatusCode != http.StatusBadRequest || !strings.Contains(string(deniedBody), "命中全局禁止规则") {
+		t.Fatalf("expected 400 deny rule rejection for dns_server 172.16.1.53, got status=%d body=%s", respDeniedDNS.StatusCode, deniedBody)
+	}
+
+	// User-supplied dns_server within updated allow_rules and not denied -> 201.
+	snapDynAllowed := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeDNS,
+		Target: "ok.allowed.dn11",
+		Params: model.ProbeParams{DNS: &model.DNSParams{RecordType: "A", DNSServer: "172.16.2.53"}},
+	})
+	if snapDynAllowed.Params.DNS == nil || snapDynAllowed.Params.DNS.DNSServer != "172.16.2.53" {
+		t.Fatalf("expected allowed dns_server 172.16.2.53, got %+v", snapDynAllowed.Params.DNS)
 	}
 
 	// Submitting empty allow/deny rule arrays must succeed and serialize as [] (not null).
@@ -986,19 +1165,59 @@ func TestSSERealtimeDN11EnrichmentAndFixedDNSAndNoIPv6(t *testing.T) {
 		}
 	}
 
-	// 2. DNS task always forces dns_server to 172.16.255.53 even if client tries to override.
+	// 2. Custom dns_server validation: invalid formats return 400, omitted normalizes to 172.16.255.53,
+	//    and valid IPv4 propagates to snapshot & agent subtask execution.
+	for _, badDNS := range []string{
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"dns.google"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"8.8.8.8:53"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"::1"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"::ffff:8.8.8.8"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"172.16.255.0/24"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"[172.16.255.53]"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"8.8.8.8 1.1.1.1"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"record_type":"A","dns_server":"0172.016.255.053"}}}`,
+	} {
+		badDNSResp, err := http.Post(stack.httpSrv.URL+"/api/v1/tasks", "application/json", strings.NewReader(badDNS))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badDNSResp.Body.Close()
+		if badDNSResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid dns_server payload %s, got %d", badDNS, badDNSResp.StatusCode)
+		}
+	}
+
 	dnsSnap := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
 		Type:   model.ProbeDNS,
 		Target: "example.dn11",
 		Params: model.ProbeParams{
 			DNS: &model.DNSParams{
 				RecordType: "A",
-				DNSServer:  "8.8.8.8",
 			},
 		},
 	})
-	if dnsSnap.Params.DNS == nil || dnsSnap.Params.DNS.DNSServer != "172.16.255.53" {
-		t.Fatalf("expected fixed DNS server 172.16.255.53, got %+v", dnsSnap.Params.DNS)
+	if dnsSnap.Params.DNS == nil || dnsSnap.Params.DNS.RecordType != "A" || dnsSnap.Params.DNS.DNSServer != "172.16.255.53" {
+		t.Fatalf("expected normalized DNSParams{RecordType: A, DNSServer: 172.16.255.53}, got %+v", dnsSnap.Params.DNS)
+	}
+
+	customDNSSnap := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:    model.ProbeDNS,
+		Target:  "example.dn11",
+		NodeIDs: []uuid.UUID{rec1.ID},
+		Params: model.ProbeParams{
+			DNS: &model.DNSParams{
+				RecordType: "A",
+				DNSServer:  " 127.0.0.1 ",
+			},
+		},
+	})
+	if customDNSSnap.Params.DNS == nil || customDNSSnap.Params.DNS.DNSServer != "127.0.0.1" {
+		t.Fatalf("expected trimmed canonical DNSServer 127.0.0.1, got %+v", customDNSSnap.Params.DNS)
+	}
+	doneCustomDNS := waitForSSEDone(t, stack.httpSrv.URL, customDNSSnap.TaskID)
+	resCustomDNS := doneCustomDNS.Results[rec1.ID]
+	if resCustomDNS == nil || resCustomDNS.DNS == nil || resCustomDNS.DNS.ServerUsed != "127.0.0.1:53" {
+		t.Fatalf("expected agent subtask to propagate ServerUsed=127.0.0.1:53, got %+v", resCustomDNS)
 	}
 
 	// 3. Verify SSE "progress" and "result" events carry DN11 ASN ownership BEFORE "done".
@@ -1091,4 +1310,427 @@ func TestSSERealtimeDN11EnrichmentAndFixedDNSAndNoIPv6(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected live SSE DN11 enrichment before done: gotProgressDN11=%v gotResultDN11=%v", gotProgressDN11, gotResultDN11)
+}
+
+func TestTaskValidationModeAndUnknownFields(t *testing.T) {
+	stack := startTestStack(t, 20)
+	registerDBNodeAndStartAgent(t, stack, "校验节点", "香港", "DN11-BGP", 4211110101, 4)
+	waitForOnlineNodes(t, stack.httpSrv.URL, 1)
+
+	postRaw := func(body string) int {
+		resp, err := http.Post(stack.httpSrv.URL+"/api/v1/tasks", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Valid modes
+	for _, validBody := range []string{
+		`{"type":"ping","target":"127.0.0.1"}`,
+		`{"type":"ping","target":"127.0.0.1","mode":"single"}`,
+		`{"type":"ping","target":"127.0.0.1","mode":"continuous"}`,
+		`{"type":"tcping","target":"127.0.0.1","mode":"continuous","params":{"tcping":{"port":80}}}`,
+		`{"type":"http","target":"http://127.0.0.1","mode":"single"}`,
+		`{"type":"http","target":"HTTP://127.0.0.1:8080/ok","mode":"single"}`,
+		`{"type":"http","target":"HTTPS://127.0.0.1:8443/ok","mode":"single"}`,
+		`{"type":"traceroute","target":"127.0.0.1","mode":"single"}`,
+		`{"type":"dns","target":"example.dn11","mode":"single"}`,
+		`{"type":"dns","target":"example.dn11","mode":"single","params":{"dns":{"dns_server":"1.1.1.1"}}}`,
+		`{"type":"dns","target":"example.dn11","mode":"single","params":{"dns":{"dns_server":" 8.8.8.8 "}}}`,
+		`{"type":"dns","target":"example.dn11","mode":"single","params":{"dns":{"dns_server":"   "}}}`,
+	} {
+		if code := postRaw(validBody); code != http.StatusCreated {
+			t.Fatalf("valid payload %s returned %d, want 201", validBody, code)
+		}
+	}
+
+	// Verify scheme normalization in returned TaskSnapshot.
+	upperSnap := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeHTTP,
+		Target: "HTTPS://127.0.0.1:8443/MixedCase",
+	})
+	if upperSnap.Target != "https://127.0.0.1:8443/MixedCase" {
+		t.Fatalf("expected lowercase scheme normalization, got %q", upperSnap.Target)
+	}
+
+	// Invalid modes, disallowed continuous types, removed/unknown fields, foreign params, non-HTTP schemes, non-canonical IPv4, trailing tokens
+	for _, invalidBody := range []string{
+		`{"type":"ping","target":"127.0.0.1","mode":"burst"}`,
+		`{"type":"http","target":"http://127.0.0.1","mode":"continuous"}`,
+		`{"type":"traceroute","target":"127.0.0.1","mode":"continuous"}`,
+		`{"type":"dns","target":"example.dn11","mode":"continuous"}`,
+		`{"type":"ping","target":"127.0.0.1","timeout_ms":5000}`,
+		`{"type":"ping","target":"127.0.0.1","continuous_interval_sec":5}`,
+		`{"type":"ping","target":"127.0.0.1","params":{"ping":{"count":4}}}`,
+		`{"type":"ping","target":"127.0.0.1","params":{"ping":{}}}`,
+		`{"type":"ping","target":"127.0.0.1","params":{"dns":{"dns_server":"evil.com"}}}`,
+		`{"type":"ping","target":"127.0.0.1","params":{"http":{"method":"GET"}}}`,
+		`{"type":"ping","target":"127.0.0.1","params":{"tcping":{"port":80}}}`,
+		`{"type":"traceroute","target":"127.0.0.1","params":{"tcping":{"port":80}}}`,
+		`{"type":"http","target":"http://127.0.0.1","params":{"dns":{"record_type":"A"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"http":{"method":"GET"}}}`,
+		`{"type":"http","target":"ftp://127.0.0.1/ok"}`,
+		`{"type":"http","target":"file:///etc/passwd"}`,
+		`{"type":"http","target":"javascript:alert(1)"}`,
+		`{"type":"http","target":"http://:8080/ok"}`,
+		`{"type":"http","target":"http://127.0.0.1:99999/ok"}`,
+		`{"type":"ping","target":"://bad"}`,
+		`{"type":"ping","target":"http://:8080"}`,
+		`{"type":"tcping","target":"://bad","params":{"tcping":{"port":80}}}`,
+		`{"type":"traceroute","target":"http://:8080"}`,
+		`{"type":"ping","target":"::ffff:127.0.0.1"}`,
+		`{"type":"http","target":"http://[::ffff:127.0.0.1]:8080/ok"}`,
+		`{"type":"ping","target":"0177.0.0.1"}`,
+		`{"type":"ping","target":"127.1"}`,
+		`{"type":"ping","target":"2130706433"}`,
+		`{"type":"ping","target":"0x7f000001"}`,
+		`{"type":"http","target":"http://0177.0.0.1:80/ok"}`,
+		`{"type":"http","target":"http://127.1:80/ok"}`,
+		`{"type":"tcping","target":"127.0.0.1","params":{"tcping":{"port":80,"count":4}}}`,
+		`{"type":"tcping","target":"127.0.0.1","params":{"tcping":{"port":80,"interval_ms":200}}}`,
+		`{"type":"http","target":"http://127.0.0.1","params":{"http":{"follow_redirects":true}}}`,
+		`{"type":"http","target":"http://127.0.0.1","params":{"http":{"insecure_skip_verify":true}}}`,
+		`{"type":"http","target":"http://127.0.0.1","params":{"http":{"host_header":"evil.dn11"}}}`,
+		`{"type":"http","target":"http://127.0.0.1","params":{"http":{"headers":{"X-Test":"1"}}}}`,
+		`{"type":"traceroute","target":"127.0.0.1","params":{"traceroute":{"max_hops":10}}}`,
+		`{"type":"traceroute","target":"127.0.0.1","params":{"traceroute":{}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"dns_server":"dns.google"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"dns_server":"1.1.1.1:53"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"dns_server":"::1"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"dns_server":"::ffff:1.1.1.1"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"dns_server":"1.1.1.0/24"}}}`,
+		`{"type":"dns","target":"example.dn11","params":{"dns":{"unknown_field":1}}}`,
+		`{"type":"ping","target":"127.0.0.1"}{"extra":1}`,
+	} {
+		if code := postRaw(invalidBody); code != http.StatusBadRequest {
+			t.Fatalf("invalid payload %s returned %d, want 400", invalidBody, code)
+		}
+	}
+}
+
+func TestE2EHTTPNoRedirectAndStrictTLS(t *testing.T) {
+	stack := startTestStack(t, 20)
+	rec, _ := registerDBNodeAndStartAgent(t, stack, "HTTP测试节点", "香港", "DN11-BGP", 4211110101, 4)
+	waitForOnlineNodes(t, stack.httpSrv.URL, 1)
+
+	// 1. 302 redirect endpoint must NOT be followed.
+	var hitFinal atomic.Bool
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/final" {
+			hitFinal.Store(true)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/final", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	redirSnap := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeHTTP,
+		Target: redirSrv.URL + "/redir",
+	})
+	doneRedir := waitForSSEDone(t, stack.httpSrv.URL, redirSnap.TaskID)
+	resRedir := doneRedir.Results[rec.ID]
+	if resRedir == nil || resRedir.Status != model.StatusCompleted || resRedir.HTTP == nil {
+		t.Fatalf("unexpected 302 HTTP result: %+v", resRedir)
+	}
+	if resRedir.HTTP.StatusCode != http.StatusFound || resRedir.HTTP.RedirectCount != 0 || resRedir.HTTP.FinalURL != redirSrv.URL+"/redir" {
+		t.Fatalf("expected unfollowed 302 with redirect_count=0, got %+v", resRedir.HTTP)
+	}
+	if hitFinal.Load() {
+		t.Fatal("redirect target /final was unexpectedly hit by agent")
+	}
+
+	// 2. Untrusted/self-signed TLS server must fail TLS verification.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+
+	tlsSnap := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeHTTP,
+		Target: tlsSrv.URL,
+	})
+	doneTLS := waitForSSEDone(t, stack.httpSrv.URL, tlsSnap.TaskID)
+	resTLS := doneTLS.Results[rec.ID]
+	if resTLS == nil || resTLS.Status != model.StatusError || resTLS.HTTP != nil || resTLS.ErrorMessage == "" {
+		t.Fatalf("expected TLS verification failure StatusError, got %+v", resTLS)
+	}
+}
+
+func TestOrchestratorSnapshotDeepCopyAndCancelTerminalGuard(t *testing.T) {
+	stack := startTestStack(t, 20)
+	// Register an online node in DB/Hub WITHOUT starting an agent so we control exact NATS events deterministically.
+	id := uuid.New()
+	creds, err := stack.authMgr.IssueAgentCreds(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stack.store.CreateNode(context.Background(), &store.NodeRecord{
+		ID:             id,
+		Name:           "并发快照测试节点",
+		Region:         "香港",
+		Group:          "DN11-BGP",
+		ASN:            4211110999,
+		MaxConcurrency: 4,
+		Creds:          creds,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hbPayload, _ := json.Marshal(model.AgentHeartbeat{
+		NodeID:          id,
+		Capabilities:    []model.ProbeType{model.ProbePing, model.ProbeTraceroute, model.ProbeTcping},
+		MaxConcurrency:  4,
+		Version:         "1.0.0",
+		TimestampUnixMs: time.Now().UnixMilli(),
+	})
+	if err := stack.broker.Conn().Publish("agent.hb."+id.String(), hbPayload); err != nil {
+		t.Fatal(err)
+	}
+	_ = stack.broker.Conn().Flush()
+	waitForOnlineNodes(t, stack.httpSrv.URL, 1)
+
+	// (a) Deep-copy snapshot isolation under concurrent GetTask / HTTP GET / json.Marshal during multi-hop progress updates.
+	snapInit := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbeTraceroute,
+		Target: "172.16.10.1",
+	})
+	publishHop := func(hopNum uint32, ip string) {
+		_ = stack.broker.PublishResult(context.Background(), &model.TaskEvent{
+			EventType: "progress",
+			TaskID:    snapInit.TaskID,
+			NodeID:    id,
+			Type:      model.ProbeTraceroute,
+			Status:    model.StatusRunning,
+			Progress: &model.ProgressPayload{
+				TracerouteHop: &model.TracerouteHop{
+					Hop:      hopNum,
+					IP:       ip,
+					RTTsMs:   []float64{float64(hopNum)},
+					AvgRTTMs: float64(hopNum),
+				},
+			},
+		})
+	}
+	publishHop(1, "172.16.1.1")
+
+	var snap1 *model.TaskSnapshot
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s, ok := stack.orch.GetTask(snapInit.TaskID)
+		if ok && s.Results[id] != nil && s.Results[id].Traceroute != nil && len(s.Results[id].Traceroute.Hops) == 1 {
+			snap1 = s
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if snap1 == nil {
+		t.Fatal("timed out waiting for initial hop=1 snapshot")
+	}
+
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					if s, ok := stack.orch.GetTask(snapInit.TaskID); ok {
+						_, _ = json.Marshal(s)
+					}
+					resp, err := http.Get(stack.httpSrv.URL + "/api/v1/tasks/" + snapInit.TaskID)
+					if err == nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+				}
+			}
+		}()
+	}
+
+	for hop := uint32(2); hop <= 11; hop++ {
+		publishHop(hop, fmt.Sprintf("172.16.1.%d", hop))
+		time.Sleep(5 * time.Millisecond)
+	}
+	deadlineHops := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineHops) {
+		s, _ := stack.orch.GetTask(snapInit.TaskID)
+		if s != nil && s.Results[id] != nil && s.Results[id].Traceroute != nil && len(s.Results[id].Traceroute.Hops) == 11 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	close(stopReaders)
+	wg.Wait()
+
+	// Verify snap1 was completely isolated from subsequent progress mutations.
+	if len(snap1.Results[id].Traceroute.Hops) != 1 || snap1.Results[id].Traceroute.Hops[0].Hop != 1 || len(snap1.Results[id].Traceroute.Hops[0].RTTsMs) != 1 {
+		t.Fatalf("snap1 was mutated by subsequent progress events: %+v", snap1.Results[id].Traceroute)
+	}
+	snapFinal, _ := stack.orch.GetTask(snapInit.TaskID)
+	if snapFinal == nil || snapFinal.Results[id].Traceroute == nil || len(snapFinal.Results[id].Traceroute.Hops) != 11 {
+		t.Fatalf("expected 11 hops in final snapshot, got %+v", snapFinal)
+	}
+
+	// (b) CancelTask followed by late agent "completed" result must preserve StatusCancelled (terminal-state guard),
+	//     and CancelTask must still publish cancel events even if the caller's request ctx is immediately cancelled.
+	cancelCtx, cancelReq := context.WithCancel(context.Background())
+	cancelReq() // Simulate HTTP client disconnecting immediately as CancelTask runs.
+	if _, err := stack.orch.CancelTask(cancelCtx, snapInit.TaskID); err != nil {
+		t.Fatalf("CancelTask with cancelled caller ctx failed: %v", err)
+	}
+	doneCancel := waitForSSEDone(t, stack.httpSrv.URL, snapInit.TaskID)
+	if !doneCancel.Cancelled || doneCancel.Results[id].Status != model.StatusCancelled {
+		t.Fatalf("expected StatusCancelled after CancelTask, got %+v", doneCancel.Results[id])
+	}
+
+	// Publish a late agent "completed" result for the already-cancelled task.
+	_ = stack.broker.PublishResult(context.Background(), &model.TaskEvent{
+		EventType: "result",
+		TaskID:    snapInit.TaskID,
+		NodeID:    id,
+		Type:      model.ProbeTraceroute,
+		Status:    model.StatusCompleted,
+		Result: &model.NodeTaskResult{
+			TaskID:     snapInit.TaskID,
+			NodeID:     id,
+			Type:       model.ProbeTraceroute,
+			Status:     model.StatusCompleted,
+			ResolvedIP: "172.16.10.1",
+		},
+	})
+	time.Sleep(120 * time.Millisecond)
+	afterLate, _ := stack.orch.GetTask(snapInit.TaskID)
+	if afterLate.Results[id].Status != model.StatusCancelled {
+		t.Fatalf("late result overwrote terminal StatusCancelled: got %s", afterLate.Results[id].Status)
+	}
+
+	// (c) CancelTask on an already-completed task must NOT set Cancelled=true.
+	snapDoneTask := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbePing,
+		Target: "172.16.10.1",
+	})
+	_ = stack.broker.PublishResult(context.Background(), &model.TaskEvent{
+		EventType: "result",
+		TaskID:    snapDoneTask.TaskID,
+		NodeID:    id,
+		Type:      model.ProbePing,
+		Status:    model.StatusCompleted,
+		Result: &model.NodeTaskResult{
+			TaskID: snapDoneTask.TaskID,
+			NodeID: id,
+			Type:   model.ProbePing,
+			Status: model.StatusCompleted,
+			Ping:   &model.PingResult{Sent: 1, Received: 1, Packets: []model.PingPacket{{Seq: 1, RTTMs: 1.0}}},
+		},
+	})
+	doneSnap := waitForSSEDone(t, stack.httpSrv.URL, snapDoneTask.TaskID)
+	if doneSnap.Cancelled || doneSnap.Results[id].Status != model.StatusCompleted {
+		t.Fatalf("expected completed non-cancelled task, got %+v", doneSnap)
+	}
+	afterCancelDone, err := stack.orch.CancelTask(context.Background(), snapDoneTask.TaskID)
+	if err != nil {
+		t.Fatalf("CancelTask on completed task failed: %v", err)
+	}
+	if afterCancelDone.Cancelled || afterCancelDone.Results[id].Status != model.StatusCompleted {
+		t.Fatalf("CancelTask must not set Cancelled=true on completed task, got %+v", afterCancelDone)
+	}
+
+	// (d) Concurrent CancelTask vs StatusCompleted race across 30 iterations must never yield Cancelled=true when all nodes completed.
+	for iter := 0; iter < 30; iter++ {
+		raceSnap := createTaskHTTP(t, stack.httpSrv.URL, model.CreateTaskRequest{
+			Type:   model.ProbeTcping,
+			Target: "172.16.10.1",
+			Params: model.ProbeParams{Tcping: &model.TcpingParams{Port: 80}},
+		})
+		var raceWG sync.WaitGroup
+		raceWG.Add(2)
+		go func() {
+			defer raceWG.Done()
+			_ = stack.broker.PublishResult(context.Background(), &model.TaskEvent{
+				EventType: "result",
+				TaskID:    raceSnap.TaskID,
+				NodeID:    id,
+				Type:      model.ProbeTcping,
+				Status:    model.StatusCompleted,
+				Result: &model.NodeTaskResult{
+					TaskID: raceSnap.TaskID,
+					NodeID: id,
+					Type:   model.ProbeTcping,
+					Status: model.StatusCompleted,
+				},
+			})
+		}()
+		go func() {
+			defer raceWG.Done()
+			if iter%2 == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			_, _ = stack.orch.CancelTask(context.Background(), raceSnap.TaskID)
+		}()
+		raceWG.Wait()
+		raceDone := waitForSSEDone(t, stack.httpSrv.URL, raceSnap.TaskID)
+		nodeStatus := raceDone.Results[id].Status
+		if nodeStatus == model.StatusCompleted && raceDone.Cancelled {
+			t.Fatalf("iter=%d: terminal race produced Cancelled=true while node status=%s", iter, nodeStatus)
+		}
+		if nodeStatus == model.StatusCancelled && !raceDone.Cancelled {
+			t.Fatalf("iter=%d: node status=%s but Cancelled=false", iter, nodeStatus)
+		}
+	}
+}
+
+func TestHTTPHandlerRateLimit429Integration(t *testing.T) {
+	stack := startTestStack(t, 20)
+	registerDBNodeAndStartAgent(t, stack, "限流测试节点", "华东", "DN11-BGP", 4211110111, 4)
+	waitForOnlineNodes(t, stack.httpSrv.URL, 1)
+
+	lim := server.NewIPRateLimiter(6, 1)
+	rlSrv := httptest.NewServer(server.NewHTTPHandler(stack.cfg, stack.hub, stack.orch, stack.store, lim, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer rlSrv.Close()
+
+	// 1st valid POST consumes burst=1 -> 201 Created.
+	snap := createTaskHTTP(t, rlSrv.URL, model.CreateTaskRequest{
+		Type:   model.ProbePing,
+		Target: "127.0.0.1",
+	})
+	if snap.TaskID == "" {
+		t.Fatal("expected valid task ID on 1st POST")
+	}
+
+	// 2nd POST immediately exceeds rate limit -> 429 JSON {"error": ...}.
+	raw, _ := json.Marshal(model.CreateTaskRequest{Type: model.ProbePing, Target: "127.0.0.1"})
+	resp429, err := http.Post(rlSrv.URL+"/api/v1/tasks", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body429, _ := io.ReadAll(resp429.Body)
+	_ = resp429.Body.Close()
+	if resp429.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 2nd POST, got %d body=%s", resp429.StatusCode, body429)
+	}
+	var errObj map[string]any
+	if err := json.Unmarshal(body429, &errObj); err != nil || strings.TrimSpace(fmt.Sprint(errObj["error"])) == "" {
+		t.Fatalf("expected JSON {error: ...} on 429, got %s", body429)
+	}
+
+	// GET /api/v1/meta and GET /api/v1/nodes remain 200.
+	for _, path := range []string{"/api/v1/meta", "/api/v1/nodes"} {
+		r, err := http.Get(rlSrv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s during 429 returned %d, want 200", path, r.StatusCode)
+		}
+	}
 }

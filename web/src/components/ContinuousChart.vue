@@ -298,10 +298,7 @@ function toggleLegend(nodeID: string) {
               : '持续测试已停止'
           }}
         </strong>
-        <span class="badge badge-blue mono">
-          第 {{ session.round }}<template v-if="session.maxRounds > 0">/{{ session.maxRounds }}</template> 轮
-        </span>
-        <span class="badge badge-slate mono">间隔 {{ session.intervalSec }}s</span>
+        <span class="badge badge-blue mono">第 {{ session.round }} 轮</span>
         <span class="badge badge-slate mono">耗时 {{ formatDuration(session.elapsedSec) }}</span>
         <span class="target-tag mono">{{ session.target }}</span>
       </div>

@@ -16,6 +16,13 @@ import (
 // ProgressFunc is invoked when an incremental probe update (ping packet or traceroute hop) is ready.
 type ProgressFunc func(payload *model.ProgressPayload)
 
+func defaultTimeoutMs(probeType model.ProbeType) uint32 {
+	if probeType == model.ProbeTraceroute {
+		return 40000
+	}
+	return 15000
+}
+
 // Run executes a diagnostic probe according to probeType and returns the final NodeTaskResult.
 func Run(
 	ctx context.Context,
@@ -28,7 +35,7 @@ func Run(
 	onProgress ProgressFunc,
 ) *model.NodeTaskResult {
 	if timeoutMs == 0 {
-		timeoutMs = 15000
+		timeoutMs = defaultTimeoutMs(probeType)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
@@ -44,11 +51,7 @@ func Run(
 
 	switch probeType {
 	case model.ProbePing:
-		p := model.PingParams{}
-		if params.Ping != nil {
-			p = *params.Ping
-		}
-		resolved, pingRes, status, err := runPing(probeCtx, target, p, onProgress)
+		resolved, pingRes, status, err := runPing(probeCtx, target, onProgress)
 		res.ResolvedIP = resolved
 		res.Ping = pingRes
 		res.Status = status
@@ -70,7 +73,7 @@ func Run(
 		}
 
 	case model.ProbeHTTP:
-		p := model.HTTPParams{FollowRedirects: true}
+		p := model.HTTPParams{}
 		if params.HTTP != nil {
 			p = *params.HTTP
 		}
@@ -83,11 +86,7 @@ func Run(
 		}
 
 	case model.ProbeTraceroute:
-		p := model.TracerouteParams{}
-		if params.Traceroute != nil {
-			p = *params.Traceroute
-		}
-		resolved, traceRes, status, err := runTraceroute(probeCtx, target, p, onProgress)
+		resolved, traceRes, status, err := runTraceroute(probeCtx, target, onProgress)
 		res.ResolvedIP = resolved
 		res.Traceroute = traceRes
 		res.Status = status
@@ -130,7 +129,7 @@ func Run(
 // extractHost cleans a user-supplied target (hostname, IP, host:port, or URL) into a bare host/IP.
 func extractHost(target string) string {
 	t := strings.TrimSpace(target)
-	if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
+	if strings.Contains(t, "://") {
 		if u, err := url.Parse(t); err == nil && u.Hostname() != "" {
 			return u.Hostname()
 		}

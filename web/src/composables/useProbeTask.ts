@@ -1,7 +1,15 @@
 import { computed, onUnmounted, ref } from 'vue'
 import { cancelTask, createTask, subscribeTaskStream } from '@/api/client'
 import { closeErrorModal, showErrorModal } from '@/composables/useErrorModal'
-import type { CreateTaskRequest, DN11Match, NodeTaskResult, ProbeType, TaskSnapshot, TaskStatus } from '@/types/api'
+import type {
+  CreateTaskRequest,
+  DN11Match,
+  NodeTaskResult,
+  ProbeParams,
+  ProbeType,
+  TaskSnapshot,
+  TaskStatus
+} from '@/types/api'
 import { toFriendlyError, type FriendlyError } from '@/utils/errors'
 import { extractPrimaryLatencyMs } from '@/utils/format'
 
@@ -10,7 +18,6 @@ export interface ContinuousTickPoint {
   ts: number
   ms: number | null
   status: TaskStatus
-  httpCode?: number
   ttl?: number
 }
 
@@ -30,7 +37,6 @@ export interface ContinuousNodeStats {
   last_ms: number | null
   last_status: TaskStatus
   last_ttl?: number
-  last_http_code?: number
   last_error?: string
   min_ms: number | null
   max_ms: number | null
@@ -50,7 +56,6 @@ export interface ContinuousSession {
   active: boolean
   paused: boolean
   round: number
-  maxRounds: number // 0 = unlimited
   intervalSec: number
   startedAt: number
   elapsedSec: number
@@ -58,12 +63,9 @@ export interface ContinuousSession {
   nodes: Record<string, ContinuousNodeStats>
 }
 
-export interface ContinuousOptions {
-  intervalSec?: number
-  maxRounds?: number
-}
-
 const MAX_HISTORY_TICKS = 120
+const CONTINUOUS_INTERVAL_SEC = 1
+const TERMINAL_STATUSES: TaskStatus[] = ['completed', 'timeout', 'error', 'overloaded', 'expired', 'cancelled']
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100
@@ -81,9 +83,11 @@ export function useProbeTask() {
   let nextRunTimer: number | undefined
   let elapsedTimer: number | undefined
   let lastReq: CreateTaskRequest | null = null
-  let lastContinuousOpts: ContinuousOptions = {}
   let activeTaskID = ''
   let continuousErrorNotified = false
+  let tickInFlight = false
+  let continuousEpoch = 0
+  let singleEpoch = 0
 
   function presentError(err: FriendlyError, withRetry = false) {
     error.value = err
@@ -124,7 +128,22 @@ export function useProbeTask() {
     }
   }
 
+  function markSnapshotCancelled(snap: TaskSnapshot) {
+    snap.cancelled = true
+    for (const r of Object.values(snap.results)) {
+      if (!TERMINAL_STATUSES.includes(r.status)) {
+        r.status = 'cancelled'
+        if (!r.error_message) {
+          r.error_message = '用户已手动取消探测'
+        }
+      }
+    }
+    recalcSnapshotCounts(snap)
+  }
+
   function stopContinuousLoop() {
+    continuousEpoch++
+    tickInFlight = false
     continuous.value = false
     clearTimers()
     if (continuousSession.value) {
@@ -134,14 +153,19 @@ export function useProbeTask() {
   }
 
   async function stopAll() {
+    const cancelEpoch = ++singleEpoch
     stopContinuousLoop()
     const pendingTaskID = activeTaskID
     cleanupStream()
     running.value = false
+    if (mode.value === 'single' && snapshot.value) {
+      markSnapshotCancelled(snapshot.value)
+    }
     if (pendingTaskID) {
       try {
         const cancelled = await cancelTask(pendingTaskID)
-        if (mode.value === 'single') {
+        if (mode.value === 'single' && cancelEpoch === singleEpoch) {
+          markSnapshotCancelled(cancelled)
           snapshot.value = cancelled
         }
       } catch {
@@ -150,34 +174,75 @@ export function useProbeTask() {
     }
   }
 
+  function buildAllowedParams(base: CreateTaskRequest): ProbeParams | undefined {
+    if (base.type === 'tcping') {
+      return { tcping: { port: base.params?.tcping?.port ?? 80 } }
+    }
+    if (base.type === 'http') {
+      return base.params?.http?.method ? { http: { method: base.params.http.method } } : undefined
+    }
+    if (base.type === 'dns') {
+      const recordType = base.params?.dns?.record_type?.trim()
+      const dnsServer = base.params?.dns?.dns_server?.trim()
+      if (!recordType && !dnsServer) return undefined
+      return {
+        dns: {
+          ...(recordType ? { record_type: recordType } : {}),
+          ...(dnsServer ? { dns_server: dnsServer } : {})
+        }
+      }
+    }
+    return undefined
+  }
+
+  function buildSingleReq(base: CreateTaskRequest): CreateTaskRequest {
+    const params = buildAllowedParams(base)
+    return {
+      type: base.type,
+      target: base.target,
+      node_ids: base.node_ids ? [...base.node_ids] : undefined,
+      regions: base.regions ? [...base.regions] : undefined,
+      groups: base.groups ? [...base.groups] : undefined,
+      mode: 'single',
+      ...(params ? { params } : {})
+    }
+  }
+
   async function startSingle(req: CreateTaskRequest) {
     stopContinuousLoop()
     mode.value = 'single'
-    lastReq = req
-    await executeSingleOnce(req)
+    const sanitized = buildSingleReq(req)
+    lastReq = sanitized
+    await executeSingleOnce(sanitized)
   }
 
   async function executeSingleOnce(req: CreateTaskRequest) {
     cleanupStream()
+    const epoch = ++singleEpoch
     error.value = null
     running.value = true
 
     try {
       const created = await createTask(req)
+      if (epoch !== singleEpoch) {
+        void cancelTask(created.task_id).catch(() => {})
+        return
+      }
       snapshot.value = created
       activeTaskID = created.task_id
 
       closeStream = subscribeTaskStream(created.task_id, {
         onSnapshot(snap) {
+          if (epoch !== singleEpoch) return
           snapshot.value = snap
         },
         onProgress(ev) {
-          if (!snapshot.value || !ev.node_id) return
+          if (epoch !== singleEpoch || !snapshot.value || !ev.node_id) return
           const cur = snapshot.value.results[ev.node_id]
           if (!cur) return
           if (
             ev.status &&
-            !['completed', 'timeout', 'error', 'overloaded', 'expired', 'cancelled'].includes(cur.status)
+            !TERMINAL_STATUSES.includes(cur.status)
           ) {
             cur.status = ev.status
           }
@@ -218,7 +283,7 @@ export function useProbeTask() {
           }
         },
         onResult(ev) {
-          if (!snapshot.value || !ev.node_id) return
+          if (epoch !== singleEpoch || !snapshot.value || !ev.node_id) return
           if (ev.result) {
             const prev = snapshot.value.results[ev.node_id]
             snapshot.value.results[ev.node_id] = {
@@ -235,55 +300,42 @@ export function useProbeTask() {
           recalcSnapshotCounts(snapshot.value)
         },
         onDone(doneSnap) {
+          if (epoch !== singleEpoch) return
           snapshot.value = doneSnap
           running.value = false
           cleanupStream()
         },
         onError(friendlyErr) {
+          if (epoch !== singleEpoch) return
           presentError(friendlyErr, true)
           running.value = false
         }
       })
     } catch (err) {
+      if (epoch !== singleEpoch) return
       presentError(toFriendlyError(err, { action: '发起探测任务', probeType: req.type }), true)
       running.value = false
     }
   }
 
   function buildContinuousTickReq(base: CreateTaskRequest): CreateTaskRequest {
-    const cloned: CreateTaskRequest = {
+    const req: CreateTaskRequest = {
       type: base.type,
       target: base.target,
       node_ids: base.node_ids ? [...base.node_ids] : undefined,
       regions: base.regions ? [...base.regions] : undefined,
       groups: base.groups ? [...base.groups] : undefined,
-      params: {}
+      mode: 'continuous'
     }
 
-    if (base.type === 'ping') {
-      cloned.timeout_ms = Math.min(base.timeout_ms ?? 3000, 4000)
-      cloned.params = {
-        ping: {
-          ...base.params?.ping,
-          count: 1
-        }
-      }
-    } else if (base.type === 'tcping') {
-      cloned.timeout_ms = Math.min(base.timeout_ms ?? 3000, 4000)
-      cloned.params = {
+    if (base.type === 'tcping') {
+      req.params = {
         tcping: {
-          port: base.params?.tcping?.port ?? 80,
-          ...base.params?.tcping,
-          count: 1
+          port: base.params?.tcping?.port ?? 80
         }
-      }
-    } else if (base.type === 'http') {
-      cloned.timeout_ms = Math.min(base.timeout_ms ?? 8000, 10000)
-      cloned.params = {
-        http: { ...base.params?.http }
       }
     }
-    return cloned
+    return req
   }
 
   function ensureContinuousNode(session: ContinuousSession, r: NodeTaskResult): ContinuousNodeStats {
@@ -331,7 +383,6 @@ export function useProbeTask() {
     entry.last_status = r.status
     entry.last_error = r.error_message
     if (r.ping?.ttl) entry.last_ttl = r.ping.ttl
-    if (r.http?.status_code) entry.last_http_code = r.http.status_code
 
     if (ms !== null) {
       entry.received++
@@ -360,7 +411,6 @@ export function useProbeTask() {
       ts,
       ms,
       status: r.status,
-      httpCode: r.http?.status_code,
       ttl: r.ping?.ttl
     })
     if (entry.samples.length > MAX_HISTORY_TICKS) {
@@ -368,20 +418,27 @@ export function useProbeTask() {
     }
   }
 
-  async function startContinuous(req: CreateTaskRequest, options: ContinuousOptions = {}) {
+  async function startContinuous(req: CreateTaskRequest) {
+    if (req.type !== 'ping' && req.type !== 'tcping') {
+      presentError({
+        code: 'VALIDATION',
+        severity: 'warning',
+        title: '不支持持续测试',
+        message: '仅 Ping 和 TCPing 支持持续测试。',
+        retryable: false
+      })
+      return
+    }
+
     stopContinuousLoop()
     cleanupStream()
-
-    const intervalSec = Math.max(1, Math.min(60, options.intervalSec ?? 2))
-    const maxRounds = Math.max(0, options.maxRounds ?? 0)
 
     mode.value = 'continuous'
     error.value = null
     continuousErrorNotified = false
     running.value = true
     continuous.value = true
-    lastReq = req
-    lastContinuousOpts = { intervalSec, maxRounds }
+    lastReq = buildContinuousTickReq(req)
 
     continuousSession.value = {
       probeType: req.type,
@@ -389,8 +446,7 @@ export function useProbeTask() {
       active: true,
       paused: false,
       round: 0,
-      maxRounds,
-      intervalSec,
+      intervalSec: CONTINUOUS_INTERVAL_SEC,
       startedAt: Date.now(),
       elapsedSec: 0,
       timestamps: [],
@@ -407,9 +463,16 @@ export function useProbeTask() {
   }
 
   async function runContinuousTick() {
+    if (nextRunTimer !== undefined) {
+      window.clearTimeout(nextRunTimer)
+      nextRunTimer = undefined
+    }
     const session = continuousSession.value
     if (!session || !session.active || session.paused || !lastReq) return
+    if (tickInFlight) return
 
+    const epoch = continuousEpoch
+    tickInFlight = true
     cleanupStream()
     const tickReq = buildContinuousTickReq(lastReq)
     const roundNum = session.round + 1
@@ -424,22 +487,34 @@ export function useProbeTask() {
     let finished = false
 
     const scheduleNext = () => {
-      if (!session.active || session.paused) return
-      if (session.maxRounds > 0 && session.round >= session.maxRounds) {
-        stopContinuousLoop()
-        running.value = false
-        return
+      if (epoch !== continuousEpoch || !session.active || session.paused) return
+      if (nextRunTimer !== undefined) {
+        window.clearTimeout(nextRunTimer)
+        nextRunTimer = undefined
       }
       const elapsed = Date.now() - tickStartMs
-      const delay = Math.max(200, session.intervalSec * 1000 - elapsed)
+      const delay = Math.max(200, CONTINUOUS_INTERVAL_SEC * 1000 - elapsed)
       nextRunTimer = window.setTimeout(() => {
-        void runContinuousTick()
+        nextRunTimer = undefined
+        if (epoch === continuousEpoch) {
+          void runContinuousTick()
+        }
       }, delay)
     }
 
     try {
       const created = await createTask(tickReq)
-      if (!session.active) return
+      if (epoch !== continuousEpoch || !session.active || session.paused) {
+        void cancelTask(created.task_id).catch(() => {})
+        if (session === continuousSession.value) {
+          tickInFlight = false
+          if (session.active && !session.paused) {
+            void runContinuousTick()
+          }
+        }
+        return
+      }
+      tickInFlight = false
       activeTaskID = created.task_id
       error.value = null
       continuousErrorNotified = false
@@ -450,11 +525,11 @@ export function useProbeTask() {
 
       closeStream = subscribeTaskStream(created.task_id, {
         onSnapshot(snap) {
-          if (!session.active) return
+          if (epoch !== continuousEpoch || !session.active) return
           for (const r of Object.values(snap.results)) {
             ensureContinuousNode(session, r)
             if (
-              ['completed', 'timeout', 'error', 'overloaded', 'expired', 'cancelled'].includes(r.status) &&
+              TERMINAL_STATUSES.includes(r.status) &&
               !recordedNodes.has(r.node_id)
             ) {
               recordedNodes.add(r.node_id)
@@ -466,14 +541,14 @@ export function useProbeTask() {
           // Single packet per tick doesn't need incremental packet updates
         },
         onResult(ev) {
-          if (!session.active || !ev.result) return
+          if (epoch !== continuousEpoch || !session.active || !ev.result) return
           if (!recordedNodes.has(ev.result.node_id)) {
             recordedNodes.add(ev.result.node_id)
             recordNodeTick(session, ev.result, roundNum, tickStartMs)
           }
         },
         onDone(doneSnap) {
-          if (finished) return
+          if (finished || epoch !== continuousEpoch) return
           finished = true
           for (const r of Object.values(doneSnap.results)) {
             if (!recordedNodes.has(r.node_id)) {
@@ -485,7 +560,7 @@ export function useProbeTask() {
           scheduleNext()
         },
         onError(friendlyErr) {
-          if (finished) return
+          if (finished || epoch !== continuousEpoch) return
           finished = true
           const enriched: FriendlyError = {
             ...friendlyErr,
@@ -506,6 +581,17 @@ export function useProbeTask() {
         }
       })
     } catch (err) {
+      if (epoch !== continuousEpoch) {
+        if (session === continuousSession.value) {
+          tickInFlight = false
+          if (session.active && !session.paused) {
+            void runContinuousTick()
+          }
+        }
+        return
+      }
+      tickInFlight = false
+      if (!session.active || session.paused) return
       const friendly = toFriendlyError(err, { action: '持续探测', probeType: tickReq.type })
       cleanupStream()
       // Stop loop immediately for non-retryable validation or policy errors
@@ -515,7 +601,7 @@ export function useProbeTask() {
         running.value = false
         return
       }
-      const retryDelaySec = Math.max(2, session.intervalSec)
+      const retryDelaySec = 2
       const enriched: FriendlyError = {
         ...friendly,
         suggestion: friendly.suggestion
@@ -530,9 +616,16 @@ export function useProbeTask() {
           onRetry: () => void runContinuousTick()
         })
       }
-      if (session.active && !session.paused) {
+      if (nextRunTimer !== undefined) {
+        window.clearTimeout(nextRunTimer)
+        nextRunTimer = undefined
+      }
+      if (epoch === continuousEpoch && session.active && !session.paused) {
         nextRunTimer = window.setTimeout(() => {
-          void runContinuousTick()
+          nextRunTimer = undefined
+          if (epoch === continuousEpoch) {
+            void runContinuousTick()
+          }
         }, retryDelaySec * 1000)
       }
     }
@@ -541,7 +634,7 @@ export function useProbeTask() {
   async function retryLast() {
     if (!lastReq) return
     if (mode.value === 'continuous') {
-      await startContinuous(lastReq, lastContinuousOpts)
+      await startContinuous(lastReq)
     } else {
       await startSingle(lastReq)
     }
@@ -549,6 +642,7 @@ export function useProbeTask() {
 
   function pauseContinuous() {
     if (!continuousSession.value || !continuousSession.value.active) return
+    continuousEpoch++
     continuousSession.value.paused = true
     if (nextRunTimer !== undefined) {
       window.clearTimeout(nextRunTimer)

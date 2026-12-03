@@ -36,8 +36,7 @@ func NewHTTPHandler(cfg *config.ServerConfig, hub *Hub, orch *Orchestrator, node
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":       "ready",
-			"online_nodes": hub.OnlineCount(),
+			"status": "ready",
 		})
 	})
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
@@ -52,9 +51,9 @@ func NewHTTPHandler(cfg *config.ServerConfig, hub *Hub, orch *Orchestrator, node
 
 	mux.HandleFunc("GET /api/v1/meta", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"site_title":   cfg.SiteTitle,
-			"network_name": cfg.NetworkName,
-			"online_nodes": hub.OnlineCount(),
+			"site_title":              cfg.SiteTitle,
+			"network_name":            cfg.NetworkName,
+			"continuous_interval_sec": continuousIntervalSec,
 		})
 	})
 
@@ -77,7 +76,6 @@ func NewHTTPHandler(cfg *config.ServerConfig, hub *Hub, orch *Orchestrator, node
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"nodes": publicNodes,
-			"total": len(publicNodes),
 		})
 	})
 
@@ -333,8 +331,15 @@ func NewHTTPHandler(cfg *config.ServerConfig, hub *Hub, orch *Orchestrator, node
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req model.CreateTaskRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "请求参数 JSON 解析失败: "+err.Error())
+			return
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "请求参数 JSON 格式错误: 存在多余内容")
 			return
 		}
 		snap, err := orch.CreateTask(r.Context(), req)

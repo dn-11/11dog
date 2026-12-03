@@ -3,11 +3,15 @@ package probe
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,13 +19,33 @@ import (
 	"github.com/dn-11/11dog/internal/model"
 )
 
+// testRootCAs is nil in production (using system root CAs) and may be set by package unit tests.
+var testRootCAs *x509.CertPool
+
 func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *model.HTTPResult, model.TaskStatus, error) {
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+	target = strings.TrimSpace(target)
+	if strings.Contains(target, "://") {
+		u, err := url.Parse(target)
+		if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) ||
+			u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+			return "", nil, model.StatusError, fmt.Errorf("invalid http url %q", target)
+		}
+		if port := u.Port(); port != "" {
+			if pn, perr := strconv.Atoi(port); perr != nil || pn < 1 || pn > 65535 {
+				return "", nil, model.StatusError, fmt.Errorf("invalid http url port %q", port)
+			}
+		}
+		u.Scheme = strings.ToLower(u.Scheme)
+		target = u.String()
+	} else {
 		target = "http://" + target
 	}
 	method := strings.ToUpper(strings.TrimSpace(p.Method))
 	if method == "" {
 		method = http.MethodGet
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return "", nil, model.StatusError, fmt.Errorf("http method must be GET or HEAD")
 	}
 
 	var mu sync.Mutex
@@ -45,7 +69,8 @@ func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *m
 		DisableKeepAlives: true,
 		Proxy:             nil, // Probe directly inside DN11 without inheriting env proxies.
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: p.InsecureSkipVerify, //nolint:gosec
+			InsecureSkipVerify: false,
+			RootCAs:            testRootCAs,
 		},
 		DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
 			c, err := baseDialer.DialContext(dctx, dialNetwork, addr)
@@ -63,18 +88,10 @@ func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *m
 	}
 	defer tr.CloseIdleConnections()
 
-	var redirectCount uint32
 	client := &http.Client{
 		Transport: tr,
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-			if !p.FollowRedirects {
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			redirectCount++
-			return nil
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 
@@ -147,12 +164,6 @@ func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *m
 		return "", nil, model.StatusError, err
 	}
 	req.Header.Set("User-Agent", "11Dog-Agent/1.0 (DN11 Network Probe)")
-	for k, v := range p.Headers {
-		req.Header.Set(k, v)
-	}
-	if p.HostHeader != "" {
-		req.Host = p.HostHeader
-	}
 
 	reqStart = time.Now()
 	readyTime = reqStart
@@ -161,7 +172,7 @@ func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *m
 		status := model.StatusError
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			status = model.StatusTimeout
-		} else if errors.Is(ctx.Err(), context.Canceled) {
+		} else if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			status = model.StatusCancelled
 		}
 		mu.Lock()
@@ -176,8 +187,10 @@ func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *m
 	endTime := time.Now()
 	if err != nil {
 		status := model.StatusError
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			status = model.StatusTimeout
+		} else if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			status = model.StatusCancelled
 		}
 		mu.Lock()
 		ip := resolvedIP
@@ -219,7 +232,7 @@ func runHTTP(ctx context.Context, target string, p model.HTTPParams) (string, *m
 		StatusText:    resp.Status,
 		FinalURL:      finalURL,
 		ContentLength: uint64(nBytes),
-		RedirectCount: redirectCount,
+		RedirectCount: 0,
 		TLSVersion:    tlsVersion,
 		TLSSubject:    tlsSubject,
 		Timing: &model.HTTPTiming{

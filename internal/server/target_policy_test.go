@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
+	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/dn-11/11dog/internal/config"
@@ -131,5 +134,59 @@ func TestTargetPolicyWildcardCIDRAndDBPersistence(t *testing.T) {
 	}
 	if emptyPol.AllowRules == nil || emptyPol.DenyRules == nil || len(emptyPol.AllowRules) != 0 || len(emptyPol.DenyRules) != 0 {
 		t.Fatalf("expected non-nil empty slices, got %#v", emptyPol)
+	}
+
+	// CheckIP unit coverage: allow/deny/unmap/subject/disabled.
+	_, err = mgr2.Update(ctx, model.TargetPolicy{
+		Enabled:    true,
+		AllowRules: []string{"172.16.0.0/16"},
+		DenyRules:  []string{"172.16.1.0/24"},
+	})
+	if err != nil {
+		t.Fatalf("Update for CheckIP test failed: %v", err)
+	}
+	if err := mgr2.CheckIP(netip.MustParseAddr("172.16.2.53"), "DNS 服务器 IP"); err != nil {
+		t.Fatalf("expected 172.16.2.53 to pass CheckIP, got %v", err)
+	}
+	if err := mgr2.CheckIP(netip.MustParseAddr("::ffff:172.16.1.53"), "DNS 服务器 IP"); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "DNS 服务器 IP 172.16.1.53 命中全局禁止规则") {
+		t.Fatalf("expected deny error for mapped IPv4 in CheckIP, got %v", err)
+	}
+	if err := mgr2.CheckIP(netip.MustParseAddr("8.8.8.8"), "DNS 服务器 IP"); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "DNS 服务器 IP 8.8.8.8 不在全局允许的测试范围内") {
+		t.Fatalf("expected allowlist error in CheckIP, got %v", err)
+	}
+	if _, err := mgr2.Update(ctx, model.TargetPolicy{Enabled: false}); err != nil {
+		t.Fatalf("disable policy failed: %v", err)
+	}
+	if err := mgr2.CheckIP(netip.MustParseAddr("8.8.8.8"), "DNS 服务器 IP"); err != nil {
+		t.Fatalf("disabled policy should allow CheckIP, got %v", err)
+	}
+
+	// Trailing-dot IP and non-canonical IPv4 coverage (Gap 4).
+	if _, err := mgr2.Update(ctx, model.TargetPolicy{
+		Enabled:    true,
+		AllowRules: []string{"172.16.0.0/16", "127.0.0.0/8"},
+		DenyRules:  []string{"127.0.0.0/8", "172.16.1.0/24"},
+	}); err != nil {
+		t.Fatalf("Update for trailing-dot IP test failed: %v", err)
+	}
+	for _, trailingAllowed := range []string{"172.16.2.10.", "http://172.16.2.10.:8080/ok"} {
+		if err := mgr2.CheckTarget(trailingAllowed); err != nil {
+			t.Errorf("expected trailing-dot allowed IP %q to pass, got %v", trailingAllowed, err)
+		}
+	}
+	for _, blocked := range []string{
+		"127.0.0.1.",
+		"http://127.0.0.1.:80/ok",
+		"172.16.1.55.",
+		"http://[::ffff:127.0.0.1]:80/ok",
+		"0177.0.0.1",
+		"127.1",
+		"2130706433",
+		"0x7f000001",
+		"http://0177.0.0.1:80/ok",
+	} {
+		if err := mgr2.CheckTarget(blocked); err == nil {
+			t.Errorf("expected target %q to be rejected by TargetPolicy, but it was allowed", blocked)
+		}
 	}
 }
